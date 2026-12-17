@@ -361,7 +361,7 @@ function App() {
           <AccountActionPage mode="verify" email={email} busy={busy} error={error} notice={notice} actionLink={actionLink} onEmail={setEmail} onSubmit={resendVerification} onVerify={accountAction.token ? verifyEmail : undefined} onBack={() => openAuth("login")} />
         )}
         {view === "reset" && (
-          <AccountActionPage mode="reset" email={email} password={resetPassword} busy={busy} error={error} notice={notice} actionLink="" onPassword={setResetPassword} onSubmit={submitPasswordReset} onBack={() => openAuth("login")} />
+          <AccountActionPage mode="reset" email={email} password={resetPassword} busy={busy} error={error} notice={notice} actionLink="" onEmail={setEmail} onPassword={setResetPassword} onSubmit={submitPasswordReset} onBack={() => openAuth("login")} />
         )}
         {view === "dashboard" && (
           <DashboardPage user={user} servers={servers} notice={notice} error={error} onSignOut={signOut} onDownload={() => navigate("download")} onHome={() => navigate("home")} />

@@ -1,0 +1,24 @@
+PROJETO CHAT 0.22.0
+
+apps/
+  web/               Site web, autenticação, convites e área da conta
+  desktop/
+    electron/         Electron main/preload e protocolo projetochat://
+    src/              Interface React, autenticação e cliente Socket.IO/WebRTC
+    .env.production.example
+  server/
+    src/index.ts      API central Express, Socket.IO, sessões e endpoint ICE
+packages/
+  shared/             Tipos e utilitários compartilhados
+
+Dockerfile            Build e execução do servidor central
+docker-compose.yml   API, Caddy HTTPS e coturn (TURN)
+Caddyfile             Proxy HTTPS para a API central
+.env.production.example
+DEPLOYMENT.md         Guia para VPS, DNS, firewall, migração e validação externa
+README.md             Visão geral, desenvolvimento e uso
+storage/              Criado na execução; banco JSON e uploads persistentes
+
+Para publicar o servidor central, siga DEPLOYMENT.md.
+Para rodar no Windows em desenvolvimento: npm.cmd install && npm.cmd run dev.
+Para build do instalador apontando para o domínio: configure apps/desktop/.env.production e rode npm.cmd run build:win.

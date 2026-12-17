@@ -1,0 +1,27 @@
+{
+  "name": "projeto-chat",
+  "version": "0.25.0",
+  "private": true,
+  "description": "Aplicativo de comunicação e ferramentas para criadores - versão 0.25.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n SERVER,DESKTOP -c auto \"npm:dev:server\" \"npm:dev:desktop\"",
+    "dev:server": "npm run dev --workspace @projeto-chat/server",
+    "dev:desktop": "npm run dev --workspace @projeto-chat/desktop",
+    "build": "npm run build --workspace @projeto-chat/server && npm run build --workspace @projeto-chat/desktop",
+    "build:win": "npm run build:win --workspace @projeto-chat/desktop",
+    "dev:second-window": "npm run dev:window --workspace @projeto-chat/desktop",
+    "dev:web": "npm run dev --workspace @projeto-chat/web",
+    "build:web": "npm run build --workspace @projeto-chat/web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  },
+  "engines": {
+    "node": ">=22.12.0 <27",
+    "npm": ">=10.0.0"
+  }
+}

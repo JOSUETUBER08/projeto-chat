@@ -1,0 +1,13 @@
+Projeto Chat 0.23.0 — Persistência PostgreSQL
+
+Extraia na raiz do repositório. Pare apenas o servidor de desenvolvimento da porta 3002 com Ctrl+C. Não pare o Docker/porta 3001.
+No apps/server/.env, mantenha SUPABASE_DB_URL e PORT=3002 e adicione DATABASE_PROVIDER=postgres.
+Rode na raiz:
+  npm.cmd install
+  npm.cmd run build --workspace @projeto-chat/server
+  npm.cmd run dev:server
+Em outro terminal:
+  curl.exe -i http://localhost:3002/api/health
+
+O health deve indicar database.provider=postgres. Se a conexão ou o carregamento falhar, o servidor aborta a inicialização em vez de voltar silenciosamente ao JSON.
+O database.json local continua como espelho de recuperação, e a instância de produção na porta 3001 não é alterada.

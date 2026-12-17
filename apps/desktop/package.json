@@ -1,0 +1,62 @@
+{
+  "name": "@projeto-chat/desktop",
+  "version": "0.25.0",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on tcp:5173 && electron electron/main.cjs\"",
+    "build": "vite build",
+    "build:win": "vite build && electron-builder --win nsis",
+    "dev:window": "electron electron/main.cjs"
+  },
+  "devDependencies": {
+    "@projeto-chat/shared": "0.2.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "concurrently": "^9.2.1",
+    "electron": "45.7.0",
+    "electron-builder": "^26.0.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.0.0",
+    "wait-on": "^8.0.5",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "socket.io-client": "^4.8.4",
+    "@sapphi-red/web-noise-suppressor": "0.4.2"
+  },
+  "build": {
+    "appId": "br.com.projetochat.desktop",
+    "productName": "Projeto Chat",
+    "protocols": [
+      {
+        "name": "Convite do Projeto Chat",
+        "schemes": [
+          "projetochat"
+        ]
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Projeto Chat"
+    }
+  }
+}

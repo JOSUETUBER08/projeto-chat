@@ -1,0 +1,5 @@
+No arquivo local apps/server/.env, preserve SUPABASE_DB_URL e PORT=3002 e acrescente:
+DATABASE_PROVIDER=postgres
+
+Não coloque a URI no repositório, no site, no aplicativo desktop ou em arquivos enviados.
+Não altere o .env usado pelo Docker/servidor da porta 3001 nesta etapa.

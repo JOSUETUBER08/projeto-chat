@@ -1,0 +1,38 @@
+PROJETO CHAT - PRIMEIRO PATCH DO CHAT HUB
+
+O QUE ESTE PATCH ADICIONA
+- Nova entrada "Projeto Chat Hub" no menu lateral.
+- Página central com 12 módulos planejados, filtrados por área.
+- Janela de detalhes para cada módulo.
+- Temas escuro e claro para a nova página.
+
+IMPORTANTE
+Este patch adiciona a estrutura visual e a navegação do Hub. Os módulos Studio,
+Squad, Replay, Backup, Director, Workspace, Memory, Coach, Bridge, Atmosphere,
+Instant Replay e Marketplace ainda não estão implementados funcionalmente.
+Eles aparecem como planejados para não dar a impressão de que já estão ativos.
+
+COMO APLICAR
+1. Feche o Projeto Chat e o VS Code, se estiverem usando arquivos do projeto.
+2. Faça uma cópia de segurança dos arquivos atuais:
+   apps/desktop/src/App.tsx
+   apps/desktop/src/styles.css
+3. Extraia o conteúdo deste ZIP na raiz do projeto, mantendo as pastas.
+   Exemplo da raiz: C:\Users\josue\Downloads\projeto-chat-inicial\projeto-chat
+4. Quando o Windows perguntar, permita substituir App.tsx e styles.css.
+   A pasta features e o arquivo ChatHub.tsx serão adicionados.
+5. Abra o PowerShell na raiz do projeto e execute:
+   npm.cmd run build --workspace @projeto-chat/desktop
+6. Para testar durante o desenvolvimento, execute:
+   npm.cmd run dev
+7. Clique no novo ícone de casinha (⌂) na barra lateral para abrir o Hub.
+
+NÃO GERE O INSTALADOR AINDA
+Primeiro confira o build e teste a nova página. Só depois de validar o restante
+poderemos gerar o instalador com npm.cmd run build:win.
+
+ESCOPO
+Este patch não altera o servidor, autenticação, banco de dados, Docker, chamadas,
+contas, convites ou dados persistentes. A validação realizada antes da entrega
+foi de sintaxe TypeScript/JSX; o build completo ainda deve ser executado no
+ambiente Windows do projeto, com suas dependências instaladas.

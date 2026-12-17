@@ -1,0 +1,66 @@
+services:
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      DATA_DIR: /data
+      UPLOAD_DIR: /data/uploads
+      TRUST_PROXY: "1"
+    expose:
+      - "3001"
+    volumes:
+      - ./storage:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    environment:
+      CHAT_DOMAIN: ${CHAT_DOMAIN:?Configure CHAT_DOMAIN no arquivo .env}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # Host networking evita anunciar um IP/porta relay de uma rede bridge Docker.
+  # Este serviço destina-se a um VPS Linux com IP público diretamente roteável.
+  turn:
+    image: coturn/coturn:4.6.2
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--realm=${TURN_REALM:?Configure TURN_REALM no arquivo .env}"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${TURN_SHARED_SECRET:?Configure TURN_SHARED_SECRET no arquivo .env}"
+      - "--external-ip=${TURN_EXTERNAL_IP:?Configure TURN_EXTERNAL_IP no arquivo .env}"
+      - "--listening-ip=0.0.0.0"
+      - "--listening-port=3478"
+      - "--min-port=49160"
+      - "--max-port=49200"
+      - "--fingerprint"
+      - "--no-cli"
+      - "--no-multicast-peers"
+
+volumes:
+  caddy_data:
+  caddy_config:

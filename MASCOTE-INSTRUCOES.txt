@@ -1,0 +1,14 @@
+PROJETO CHAT — MASCOTE OFICIAL
+
+Este patch integra a imagem enviada pelo usuário como mascote do site e do aplicativo Windows.
+
+1. Faça backup do projeto atual.
+2. Extraia o conteúdo deste ZIP na raiz do projeto, preservando a estrutura de pastas.
+3. Execute: npm.cmd run build --workspace @projeto-chat/web
+4. Execute: npm.cmd run build --workspace @projeto-chat/desktop
+5. Para gerar o instalador Windows: npm.cmd run build:win
+
+A imagem original está em apps/web/public/mascot.webp e apps/desktop/public/mascot.webp.
+O ícone quadrado está em mascot-icon.png e o ícone do instalador Windows em apps/desktop/build/icon.ico.
+
+Não é necessário alterar o servidor nem os arquivos .env. Este patch não altera a autenticação.

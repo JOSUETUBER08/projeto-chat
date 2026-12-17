@@ -1,0 +1,36 @@
+node_modules/
+**/node_modules/
+**/dist/
+**/release/
+**/.env.local
+storage/uploads/
+*.log
+.DS_Store
+
+# Segredos e configuraÃ§Ã£o por ambiente (mantenha apenas os exemplos versionados)
+.env
+.env.*
+!.env.production.example
+
+# Public examples for the website environment
+!apps/web/.env.example
+!apps/web/.env.production.example
+!apps/server/.env.example
+
+# Dados locais e espelho do banco
+database.json
+**/database.json
+database.json-*
+**/database.json-*
+
+# Pacotes antigos de atualização
+ProjetoChat-*.zip
+
+# Backups locais
+*.bak
+
+# Backups locais
+*.bak
+
+# Backups locais
+*.bak

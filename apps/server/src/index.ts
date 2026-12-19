@@ -1281,26 +1281,99 @@ app.get("/api/health", (_request, response) => {
   });
 });
 
-app.get("/api/rtc/ice", requireAuth, (request, response) => {
+app.get("/api/rtc/ice", requireAuth, async (request, response) => {
   const user = requestUser(request)!;
+  const turnixToken = process.env.TURNIX_API_TOKEN?.trim() ?? "";
+
+  if (turnixToken) {
+    try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${turnixToken}`,
+        "Content-Type": "application/json"
+      };
+
+      const clientIp = request.ip?.trim();
+      if (clientIp) headers["X-TURN-CLIENT-IP"] = clientIp;
+
+      const turnixResponse = await fetch("https://turnix.io/api/v1/credentials/ice", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ttl: 3600 }),
+        signal: AbortSignal.timeout(10000)
+      });
+
+      if (!turnixResponse.ok) {
+        const status = turnixResponse.status;
+        console.error(`[rtc] Turnix retornou HTTP ${status}.`);
+        return response.status(status === 429 ? 503 : 502).json({
+          error: status === 429
+            ? "Limite de uso TURN atingido."
+            : "Não foi possível obter credenciais TURN."
+        });
+      }
+
+      const payload = await turnixResponse.json() as { iceServers?: unknown };
+
+      if (!Array.isArray(payload.iceServers)) {
+        throw new Error("Resposta da Turnix sem iceServers.");
+      }
+
+      const iceServers = payload.iceServers as Array<Record<string, unknown>>;
+
+      const turnConfigured = iceServers.some((server) => {
+        const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+        return urls.some((url: unknown) =>
+          typeof url === "string" && /^(turn|turns):/i.test(url.trim())
+        );
+      });
+
+      if (!turnConfigured) {
+        throw new Error("A resposta da Turnix não contém servidor TURN.");
+      }
+
+      response.setHeader("Cache-Control", "no-store");
+      return response.json({
+        iceServers,
+        turnConfigured: true,
+        credentialTtlSeconds: 3600
+      });
+    } catch (error) {
+      console.error(
+        "[rtc] Falha ao obter credenciais Turnix:",
+        error instanceof Error ? error.message : "erro desconhecido"
+      );
+      return response.status(503).json({
+        error: "Serviço TURN temporariamente indisponível."
+      });
+    }
+  }
+
   const stunUrls = (process.env.STUN_URLS || "stun:stun.l.google.com:19302")
     .split(",").map((url) => url.trim()).filter(Boolean);
   const turnUrls = (process.env.TURN_URLS || "").split(",").map((url) => url.trim()).filter(Boolean);
   const sharedSecret = process.env.TURN_SHARED_SECRET?.trim() ?? "";
   const ttlSeconds = Math.max(300, Math.min(24 * 60 * 60, Number(process.env.TURN_CREDENTIAL_TTL_SECONDS ?? 3600) || 3600));
   const iceServers: Array<Record<string, unknown>> = [];
+
   if (stunUrls.length) iceServers.push({ urls: stunUrls });
+
   if (turnUrls.length && sharedSecret.length >= 32) {
-    // Coturn TURN REST API: username = expiry:user-id, password = base64(HMAC-SHA1(secret, username)).
     const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
     const username = `${expiresAt}:${user.id}`;
     const credential = createHmac("sha1", sharedSecret).update(username).digest("base64");
     iceServers.push({ urls: turnUrls, username, credential, credentialType: "password" });
   }
-  response.setHeader("Cache-Control", "no-store");
-  response.json({ iceServers, turnConfigured: iceServers.some((server) => Array.isArray(server.urls) && (server.urls as string[]).some((url) => url.startsWith("turn:" ) || url.startsWith("turns:"))), credentialTtlSeconds: ttlSeconds });
-});
 
+  response.setHeader("Cache-Control", "no-store");
+  response.json({
+    iceServers,
+    turnConfigured: iceServers.some((server) =>
+      Array.isArray(server.urls) &&
+      (server.urls as string[]).some((url) => url.startsWith("turn:") || url.startsWith("turns:"))
+    ),
+    credentialTtlSeconds: ttlSeconds
+  });
+});
 function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[character] ?? character));
 }

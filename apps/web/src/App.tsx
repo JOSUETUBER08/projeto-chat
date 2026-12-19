@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
-type View = "home" | "login" | "register" | "dashboard" | "download" | "invite" | "forgot" | "verify" | "reset";
+type View = "home" | "login" | "register" | "dashboard" | "download" | "invite" | "forgot" | "verify" | "reset" | "enroll-email";
 type PublicUser = {
   id: string;
   username: string;
@@ -156,7 +156,10 @@ function App() {
       setNotice(registering ? "Conta criada. Boas-vindas ao Projeto Chat!" : "Login realizado com sucesso.");
     } catch (caught) {
       const authError = caught as Error & { code?: string };
-      if (authError.code === "EMAIL_NOT_VERIFIED") {
+      if (authError.code === "EMAIL_REQUIRED") {
+        setNotice(authError.message || "Sua conta precisa adicionar um e-mail para continuar.");
+        setView("enroll-email");
+      } else if (authError.code === "EMAIL_NOT_VERIFIED") {
         const detectedEmail = username.includes("@") ? username.trim().toLowerCase() : "";
         if (detectedEmail) setEmail(detectedEmail);
         setNotice(authError.message);
@@ -164,6 +167,31 @@ function App() {
       } else {
         setError(caught instanceof Error ? caught.message : "Não foi possível autenticar.");
       }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function requestLegacyEmail(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    setNotice("");
+    setActionLink("");
+    const targetEmail = email.trim().toLowerCase();
+    try {
+      const result = await apiRequest<{ requiresEmailVerification?: boolean; message?: string; developmentVerificationUrl?: string }>("/api/auth/legacy-email/request", {
+        method: "POST",
+        body: JSON.stringify({ username: username.trim().toLowerCase(), password, email: targetEmail })
+      });
+      if (!result.requiresEmailVerification) throw new Error("O servidor nao confirmou a solicitacao do e-mail.");
+      setEmail(targetEmail);
+      setPassword("");
+      setActionLink(result.developmentVerificationUrl || "");
+      setNotice(result.message || "E-mail adicionado! Confira sua caixa de entrada.");
+      setView("verify");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Nao foi possivel adicionar o e-mail.");
     } finally {
       setBusy(false);
     }
@@ -354,6 +382,9 @@ function App() {
             onTestServer={testAndSaveServer}
           />
         )}
+        {view === "enroll-email" && (
+          <AccountActionPage mode="enroll" email={email} busy={busy} error={error} notice={notice} actionLink={actionLink} onEmail={setEmail} onSubmit={requestLegacyEmail} onBack={() => openAuth("login")} />
+        )}
         {view === "forgot" && (
           <AccountActionPage mode="forgot" email={email} busy={busy} error={error} notice={notice} actionLink={actionLink} onEmail={setEmail} onSubmit={requestPasswordReset} onBack={() => openAuth("login")} />
         )}
@@ -476,16 +507,16 @@ function AuthPage({ mode, username, email, displayName, password, busy, error, n
 }
 
 function AccountActionPage({ mode, email, password, busy, error, notice, actionLink, onEmail, onPassword, onSubmit, onVerify, onBack }: {
-  mode: "forgot" | "verify" | "reset"; email: string; password?: string; busy: boolean; error: string; notice: string; actionLink: string;
+  mode: "forgot" | "verify" | "reset" | "enroll"; email: string; password?: string; busy: boolean; error: string; notice: string; actionLink: string;
   onEmail: (value: string) => void; onPassword?: (value: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; onVerify?: () => void; onBack: () => void;
 }) {
-  const title = mode === "forgot" ? "Recuperar senha" : mode === "reset" ? "Criar nova senha" : "Confirme seu e-mail";
-  const description = mode === "forgot" ? "Informe o e-mail da sua conta. Se ela existir, enviaremos um link de redefinição." : mode === "reset" ? "Escolha uma senha nova para sua conta do Projeto Chat." : "Confirme seu endereço para ativar a conta e proteger seu acesso.";
+  const title = mode === "forgot" ? "Recuperar senha" : mode === "reset" ? "Criar nova senha" : mode === "enroll" ? "Complete sua conta" : "Confirme seu e-mail";
+  const description = mode === "forgot" ? "Informe o e-mail da sua conta. Se ela existir, enviaremos um link de redefinição." : mode === "reset" ? "Escolha uma senha nova para sua conta do Projeto Chat." : mode === "enroll" ? "Adicione um endereço de e-mail à sua conta antiga. Vamos enviar um link para confirmar e liberar seu acesso." : "Confirme seu endereço para ativar a conta e proteger seu acesso.";
   return <section className="auth-layout container"><div className="auth-aside"><button className="back-link" onClick={onBack} type="button">← Voltar para entrar</button><div className="auth-aside-main"><span className="section-kicker">SEGURANÇA DA CONTA</span><h1>{title.split(" ").slice(0, -1).join(" ")}<br /><span className="gradient-text">{title.split(" ").slice(-1).join("")}.</span></h1><p>{description}</p><div className="auth-aside-decoration"><div className="deco-ring"/><div className="deco-core">P<span>✦</span></div></div></div></div><div className="auth-panel"><div className="auth-panel-heading"><span className="brand-mark"><img src="/mascot.webp" alt="Mascote do Projeto Chat" /></span><span className="section-kicker">PROJETO CHAT</span><h2>{title}</h2><p>{description}</p></div>{mode === "verify" && onVerify ? <div className="auth-form"><button className="button button-primary auth-submit" type="button" onClick={onVerify} disabled={busy}>{busy ? "Confirmando..." : "Confirmar meu e-mail"}</button>{error && <div className="form-alert error" role="alert">{error}</div>}{notice && <div className="form-alert success" role="status">{notice}</div>}</div> : <form className="auth-form" onSubmit={onSubmit}>
     {mode !== "reset" && <label>E-mail <input type="email" value={email} onChange={(event) => onEmail(event.currentTarget.value)} placeholder="voce@exemplo.com" maxLength={254} required autoComplete="email" /></label>}
     {mode === "reset" && <label>Nova senha <input type="password" value={password || ""} onChange={(event) => onPassword?.(event.currentTarget.value)} placeholder="Mínimo de 8 caracteres" minLength={8} maxLength={128} required autoComplete="new-password" /></label>}
     {error && <div className="form-alert error" role="alert">{error}</div>}{notice && <div className="form-alert success" role="status">{notice}</div>}
-    <button className="button button-primary auth-submit" type="submit" disabled={busy}>{busy ? "Enviando..." : mode === "forgot" ? "Enviar instruções" : mode === "reset" ? "Salvar nova senha" : "Reenviar confirmação"}<span>↗</span></button>
+    <button className="button button-primary auth-submit" type="submit" disabled={busy}>{busy ? "Enviando..." : mode === "forgot" ? "Enviar instruções" : mode === "reset" ? "Salvar nova senha" : mode === "enroll" ? "Adicionar e confirmar e-mail" : "Reenviar confirmação"}<span>↗</span></button>
   </form>}{actionLink && <a className="button button-outline full-width account-dev-link" href={actionLink} target="_blank" rel="noreferrer">Abrir link de teste</a>}<div className="auth-switch"><button type="button" onClick={onBack}>Voltar para entrar</button></div></div></section>;
 }
 
@@ -494,9 +525,32 @@ function DashboardPage({ user, servers, notice, error, onSignOut, onDownload, on
 }
 
 function DownloadPage({ onBack }: { onBack: () => void }) {
-  return <section className="download-page container"><button className="back-link" onClick={onBack} type="button">← Voltar</button><div className="download-hero-art"><div className="download-orb">P<span>✦</span></div></div><span className="section-kicker">PROJETO CHAT PARA WINDOWS</span><h1>Seu espaço está<br /><span className="gradient-text">esperando por você.</span></h1><p>O aplicativo para Windows está em desenvolvimento ativo. Estamos preparando a distribuição pública da versão 1.0.0.</p><div className="download-status"><i className="status-dot"/> Instalador público em preparação</div><div className="download-note"><b>Já tem o instalador de testes?</b><span>Continue usando a versão instalada. Esta página será atualizada quando o download público estiver disponível.</span></div></section>;
+  return (
+    <section className="download-page container">
+      <button className="back-link" onClick={onBack} type="button">← Voltar</button>
+      <div className="download-hero-art">
+        <div className="download-orb">P<span>✦</span></div>
+      </div>
+      <span className="section-kicker">PROJETO CHAT PARA WINDOWS</span>
+      <h1>Seu espaço está<br /><span className="gradient-text">esperando por você.</span></h1>
+      <p>Conecte-se aos seus amigos, participe de comunidades e aproveite o Projeto Chat no seu computador.</p>
+      <div className="download-status">
+        <i className="status-dot online" /> Download disponível
+      </div>
+      <a
+        className="button button-primary button-large download-cta"
+        href="https://github.com/JOSUETUBER08/projeto-chat/releases/latest/download/Projeto.Chat.Setup.0.26.0.exe"
+      >
+        Baixar para Windows <span aria-hidden="true">↓</span>
+      </a>
+      <p className="download-version">Versão 0.26.0 · Windows 10/11 · 64 bits</p>
+      <div className="download-note">
+        <b>Antes de instalar</b>
+        <span>Feche o Projeto Chat antes de executar o instalador. O Windows pode exibir um aviso de editor desconhecido porque o aplicativo ainda não possui assinatura digital.</span>
+      </div>
+    </section>
+  );
 }
-
 function InvitePage({ code, user, busy, error, notice, onJoin, onLogin, onRegister, onHome }: { code: string; user: PublicUser | null; busy: boolean; error: string; notice: string; onJoin: () => void; onLogin: () => void; onRegister: () => void; onHome: () => void }) {
   return <section className="invite-page container"><div className="invite-card"><button className="back-link" onClick={onHome} type="button">← Voltar</button><div className="invite-emblem">◈</div><span className="section-kicker">CONVITE DE SERVIDOR</span><h1>Você foi convidado<br />para uma <span className="gradient-text">comunidade.</span></h1><p>Entre com sua conta do Projeto Chat para aceitar o convite e fazer parte do servidor.</p><div className="invite-code"><small>CÓDIGO DO CONVITE</small><strong>{code || "NÃO INFORMADO"}</strong></div>{error && <div className="form-alert error">{error}</div>}{notice && <div className="form-alert success">{notice}</div>}{user ? <button className="button button-primary button-large full-width" onClick={onJoin} disabled={busy || !code} type="button">{busy ? "Entrando..." : "Entrar no servidor"} <span>↗</span></button> : <div className="invite-actions"><button className="button button-primary full-width" onClick={onLogin} type="button">Entrar na conta</button><button className="button button-outline full-width" onClick={onRegister} type="button">Criar uma conta</button></div>}<small className="invite-footnote">Nunca compartilhe sua senha. O convite não solicita dados além do login normal do Projeto Chat.</small></div></section>;
 }

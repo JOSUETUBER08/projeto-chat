@@ -13,3 +13,15 @@
 .brand-mark:before,.brand-mark:after{display:none!important}
 .brand-mark>span{display:none!important}
 .brand-mark img{display:block;width:100%;height:100%;object-fit:contain;border-radius:inherit}
+
+/* Download público do Projeto Chat */
+.download-cta {
+  margin-top: 24px;
+  min-width: 260px;
+  text-decoration: none;
+}
+.download-version {
+  margin: 11px 0 0 !important;
+  font-size: 10px !important;
+  color: #75829a !important;
+}

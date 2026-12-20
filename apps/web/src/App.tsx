@@ -30,9 +30,11 @@ function getInviteCode() {
 
 function getAccountAction() {
   const pathname = window.location.pathname.replace(/\/+$/, "");
-  const token = new URLSearchParams(window.location.search).get("token") || "";
-  if (pathname === "/verify-email") return { view: "verify" as const, token };
-  if (pathname === "/reset-password") return { view: "reset" as const, token };
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get("token") || "";
+  const action = params.get("action") || "";
+  if (pathname === "/verify-email" || action === "verify-email") return { view: "verify" as const, token };
+  if (pathname === "/reset-password" || action === "reset-password") return { view: "reset" as const, token };
   return { view: null, token: "" };
 }
 

@@ -921,9 +921,20 @@ async function sendAccountEmail(to: string, subject: string, text: string, html:
     });
     try {
       await transporter.sendMail({ from: config.from, to, subject, text, html });
-    } catch {
-      console.error("[email] Gmail SMTP recusou o envio.");
-      throw new Error("Não foi possível enviar o e-mail agora.");
+    } catch (error) {
+  const smtpError = error as {
+    code?: string;
+    command?: string;
+    responseCode?: number;
+  };
+
+  console.error("[email] Gmail SMTP recusou o envio:", {
+    code: smtpError.code ?? "UNKNOWN",
+    command: smtpError.command ?? "UNKNOWN",
+    responseCode: smtpError.responseCode ?? null
+  });
+
+  throw new Error("Não foi possível enviar o e-mail agora.");
     } finally {
       transporter.close();
     }

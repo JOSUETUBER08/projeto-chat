@@ -923,7 +923,10 @@ function accountActionUrl(pathname: string, token: string) {
   const config = accountEmailConfiguration();
   const baseUrl = config.webAppUrl || (process.env.NODE_ENV === "production" ? "" : "http://localhost:5180");
   if (!baseUrl) throw new Error("Configure WEB_APP_URL para gerar links de conta.");
-  const url = new URL(pathname, `${baseUrl}/`);
+  // Use a raiz do site e query params para funcionar em hospedagens estáticas
+  // que não fazem fallback automático de /verify-email e /reset-password.
+  const url = new URL("/", `${baseUrl}/`);
+  url.searchParams.set("action", pathname.includes("reset-password") ? "reset-password" : "verify-email");
   url.searchParams.set("token", token);
   return url.toString();
 }
@@ -1011,6 +1014,9 @@ async function sendAccountEmail(to: string, subject: string, text: string, html:
       throw new Error("Não foi possível enviar o e-mail agora.");
     }
 
+    console.info("[email] Google Apps Script confirmou o envio.", {
+      recipientDomain: to.split("@")[1]?.toLowerCase() ?? "unknown"
+    });
     return;
   }
 
@@ -1293,6 +1299,10 @@ app.post("/api/auth/resend-verification", async (request, response) => {
   if (!emailConfig.ready && !developmentMode) return response.status(503).json({ error: "O serviço de e-mail ainda não está configurado." });
   const genericMessage = "Se existir uma conta pendente para esse endereço, enviaremos um novo link de confirmação.";
   const user = database.users.find((item) => item.email === email && !item.emailVerifiedAt);
+  console.info("[email] Reenvio de confirmação solicitado.", {
+    recipientDomain: email.split("@")[1]?.toLowerCase() ?? "unknown",
+    pendingAccountFound: Boolean(user)
+  });
   if (!user) return response.json({ ok: true, message: genericMessage });
 
   const verificationToken = randomBytes(32).toString("hex");

@@ -915,7 +915,7 @@ function accountEmailConfiguration() {
     googleAppsScriptKey,
     from,
     webAppUrl,
-    ready: Boolean(providerReady && from && webAppUrl && secureWebAppUrl)
+    ready: Boolean(providerReady && (provider === "apps_script" || from) && webAppUrl && secureWebAppUrl)
   };
 }
 
@@ -972,6 +972,7 @@ async function sendAccountEmail(to: string, subject: string, text: string, html:
       const appsScriptResponse = await fetch(config.googleAppsScriptUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        redirect: "follow",
         body: JSON.stringify({
           key: config.googleAppsScriptKey,
           to,

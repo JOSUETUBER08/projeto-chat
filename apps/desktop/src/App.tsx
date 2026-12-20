@@ -30,7 +30,7 @@ import {
   type DesktopDisplaySource
 } from "@projeto-chat/shared";
 
-const DEFAULT_SERVER_URL = import.meta.env.VITE_SERVER_URL || "http://localhost:3001";
+const DEFAULT_SERVER_URL = import.meta.env.VITE_SERVER_URL || (import.meta.env.DEV ? "http://localhost:3001" : "https://projeto-chat-api.onrender.com");
 function getServerUrl() {
   try {
     return (localStorage.getItem("projeto-chat-server-url") || DEFAULT_SERVER_URL).trim().replace(/\/+$/, "");
@@ -659,45 +659,117 @@ function useVoiceActivity(stream: MediaStream | null | undefined, enabled = true
   const [speaking, setSpeaking] = useState(false);
 
   useEffect(() => {
-    if (!stream || !enabled) { setSpeaking(false); return; }
-    const audioTrack = stream.getAudioTracks().find((track) => track.readyState === "live");
-    if (!audioTrack) { setSpeaking(false); return; }
+    if (!stream || !enabled) {
+      setSpeaking(false);
+      return;
+    }
+
     let frame = 0;
     let disposed = false;
     let context: AudioContext | null = null;
-    try {
-      context = new AudioContext({ latencyHint: "interactive" });
-      const source = context.createMediaStreamSource(new MediaStream([audioTrack]));
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 512;
-      source.connect(analyser);
-      const samples = new Uint8Array(analyser.fftSize);
-      const checkLevel = () => {
-        if (disposed) return;
-        analyser.getByteTimeDomainData(samples);
-        let total = 0;
-        for (const sample of samples) { const value = (sample - 128) / 128; total += value * value; }
-        const rms = Math.sqrt(total / samples.length);
-        setSpeaking(audioTrack.readyState === "live" && audioTrack.enabled && rms > 0.022);
-        frame = requestAnimationFrame(checkLevel);
-      };
-      void context.resume().catch(() => undefined);
-      frame = requestAnimationFrame(checkLevel);
-    } catch (error) {
-      console.debug("Analisador de voz indisponível:", error);
+    let source: MediaStreamAudioSourceNode | null = null;
+    let analyser: AnalyserNode | null = null;
+    let activeTrack: MediaStreamTrack | null = null;
+
+    const stopAnalysis = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      source?.disconnect();
+      source = null;
+      analyser = null;
+      activeTrack = null;
+
+      if (context) {
+        void context.close().catch(() => undefined);
+        context = null;
+      }
+
       setSpeaking(false);
-    }
+    };
+
+    const attachTrack = () => {
+      if (disposed) return;
+
+      const track = stream.getAudioTracks().find(
+        (item) => item.readyState === "live"
+      );
+
+      if (!track) {
+        stopAnalysis();
+        return;
+      }
+
+      if (track === activeTrack && analyser) return;
+
+      stopAnalysis();
+      activeTrack = track;
+
+      try {
+        const audioContext = new AudioContext({ latencyHint: "interactive" });
+        const audioSource = audioContext.createMediaStreamSource(
+          new MediaStream([track])
+        );
+        const audioAnalyser = audioContext.createAnalyser();
+
+        audioAnalyser.fftSize = 512;
+        audioSource.connect(audioAnalyser);
+
+        context = audioContext;
+        source = audioSource;
+        analyser = audioAnalyser;
+
+        const samples = new Uint8Array(audioAnalyser.fftSize);
+
+        const checkLevel = () => {
+          if (disposed || activeTrack !== track) return;
+
+          if (audioContext.state === "suspended") {
+            void audioContext.resume().catch(() => undefined);
+          }
+
+          audioAnalyser.getByteTimeDomainData(samples);
+
+          let total = 0;
+          for (const sample of samples) {
+            const value = (sample - 128) / 128;
+            total += value * value;
+          }
+
+          const rms = Math.sqrt(total / samples.length);
+
+          setSpeaking(
+            track.readyState === "live" &&
+            track.enabled &&
+            !track.muted &&
+            rms > 0.022
+          );
+
+          frame = requestAnimationFrame(checkLevel);
+        };
+
+        void audioContext.resume().catch(() => undefined);
+        frame = requestAnimationFrame(checkLevel);
+      } catch (error) {
+        console.warn("Analisador de voz indisponível:", error);
+        stopAnalysis();
+      }
+    };
+
+    stream.addEventListener("addtrack", attachTrack);
+    stream.addEventListener("removetrack", attachTrack);
+
+    attachTrack();
+
     return () => {
       disposed = true;
-      cancelAnimationFrame(frame);
-      void context?.close().catch(() => undefined);
-      setSpeaking(false);
+      stream.removeEventListener("addtrack", attachTrack);
+      stream.removeEventListener("removetrack", attachTrack);
+      stopAnalysis();
     };
   }, [stream, enabled]);
 
   return speaking;
 }
-
 function VoiceActivityAvatar({ stream, disabled = false, color, avatarUrl, label }: {
   stream: MediaStream | null | undefined;
   disabled?: boolean;
@@ -1152,6 +1224,7 @@ function App() {
   const [serverUrlDraft, setServerUrlDraft] = useState(getServerUrl());
   const [serverUrlFeedback, setServerUrlFeedback] = useState("");
   const [serverUrlTesting, setServerUrlTesting] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [serverSettingsName, setServerSettingsName] = useState("");
   const [serverSettingsDescription, setServerSettingsDescription] = useState("");
   const [serverSettingsIcon, setServerSettingsIcon] = useState<string | undefined>(undefined);
@@ -2468,9 +2541,35 @@ function App() {
       }));
     };
 
+    peerConnection.oniceconnectionstatechange = () => {
+      const state = peerConnection.iceConnectionState;
+      console.info(`[webrtc:ice] ${displayName} (${peerId}): ${state}`);
+
+      if (state === "failed") {
+        setCallStatus("Falha na conexão de áudio. O servidor TURN precisa ser configurado.");
+      } else if (state === "disconnected") {
+        setCallStatus("Conexão de áudio interrompida. Tentando reconectar...");
+      } else if (state === "checking") {
+        setCallStatus("Estabelecendo conexão de áudio...");
+      } else if (state === "connected" || state === "completed") {
+        setCallStatus("Conexão de áudio estabelecida.");
+      }
+    };
+
+    peerConnection.onicecandidateerror = (event) => {
+      console.warn("[webrtc:ice-error]", {
+        peer: displayName,
+        code: event.errorCode,
+        message: event.errorText,
+        url: event.url
+      });
+    };
+
     peerConnection.onconnectionstatechange = () => {
+      console.info(`[webrtc:peer] ${displayName} (${peerId}): ${peerConnection.connectionState}`);
+
       if (peerConnection.connectionState === "failed") {
-        setCallStatus("A conexão de mídia falhou. Em redes restritas, será necessário configurar um servidor TURN.");
+        setCallStatus("A conexão de mídia falhou. Verifique a rede e o servidor TURN.");
       }
     };
 
@@ -3424,11 +3523,23 @@ function App() {
   }
 
   async function logout() {
-    try { await apiRequest<{ ok: boolean }>("/api/auth/logout", { method: "POST" }); } catch { /* token may already be invalid */ }
-    endCall();
-    socketRef.current?.disconnect();
+    const token = authTokenRef.current || authToken;
+    const serverUrl = getServerUrl();
+
+    // Encerrar recursos locais primeiro, sem esperar pela internet.
+    try {
+      endCall();
+    } catch (error) {
+      console.warn("Não foi possível encerrar a chamada:", error);
+    }
+
+    const activeSocket = socketRef.current;
+    socketRef.current = null;
+    activeSocket?.disconnect();
+
     localStorage.removeItem("projeto-chat-session");
     authTokenRef.current = "";
+
     setAuthToken("");
     setAccount(null);
     setFriends([]);
@@ -3439,9 +3550,39 @@ function App() {
     setGroups([]);
     setActiveGroup(null);
     setActiveDmUser(null);
+    setAuthPassword("");
+    setAuthError("");
+    setAuthNotice("");
+    setAuthActionUrl("");
+    setFriendFeedback("");
+    setAccountMenuOpen(false);
+    setActivePage("chat");
     setAuthState("loggedOut");
-  }
 
+    // Revogar a sessão remota sem bloquear a saída local.
+    if (token) {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 3000);
+
+      try {
+        await fetch(`${serverUrl}/api/auth/logout`, {
+          method: "POST",
+          mode: "cors",
+          cache: "no-store",
+          keepalive: true,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json"
+          },
+          signal: controller.signal
+        });
+      } catch (error) {
+        console.warn("Logout local concluído; revogação remota não confirmada.", error);
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    }
+  }
   async function sendFriendRequestTo(identifier: string) {
     if (!identifier.trim()) { setFriendFeedback("Não foi possível identificar esta conta para adicionar."); return; }
     setFriendFeedback("");
@@ -4089,7 +4230,10 @@ function App() {
   async function testAndSaveServerUrl() {
     let candidate = serverUrlDraft.trim();
     if (!candidate) { setServerUrlFeedback("Informe o endereço do servidor."); return; }
-    if (!/^https?:\/\//i.test(candidate)) candidate = `http://${candidate}`;
+    if (!/^https?:\/\//i.test(candidate)) {
+      const localAddress = /^(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/i.test(candidate);
+      candidate = `${localAddress ? "http" : "https"}://${candidate}`;
+    }
     candidate = candidate.replace(/\/+$/, "");
     try { new URL(candidate); } catch { setServerUrlFeedback("Endereço inválido. Exemplo: http://192.168.1.20:3001"); return; }
     setServerUrlTesting(true);
@@ -4942,7 +5086,7 @@ function App() {
             {authResendOpen && <button className="auth-switch" type="button" onClick={() => void resendDesktopVerification()}>Reenviar confirmação de e-mail</button>}
           </div>}
           <button className="auth-switch" type="button" onClick={() => { setAuthMode(authMode === "login" ? "register" : "login"); setAuthError(""); setAuthNotice(""); setAuthActionUrl(""); setAuthRecoveryOpen(false); setAuthResendOpen(false); }}>{authMode === "register" ? "Já tenho uma conta · Entrar" : "Ainda não tenho conta · Criar conta"}</button>
-          <details className="auth-server-connection"><summary>Endereço do servidor central</summary><label>Servidor do Projeto Chat<input value={serverUrlDraft} onChange={(event) => setServerUrlDraft(event.currentTarget.value)} placeholder="https://chat.seudominio.com" spellCheck={false}/></label><button type="button" className="secondary-button" onClick={() => void testAndSaveServerUrl()} disabled={serverUrlTesting}>{serverUrlTesting ? "Testando..." : "Testar e conectar"}</button>{serverUrlFeedback && <small role="status">{serverUrlFeedback}</small>}<small>Todos os participantes precisam usar o mesmo endereço público HTTPS. Depois da hospedagem, não será necessário Radmin.</small></details>
+          <details className="auth-server-connection"><summary>Endereço do servidor central</summary><button type="button" className="auth-switch" onClick={() => setServerUrlDraft("https://projeto-chat-api.onrender.com")}>Usar servidor oficial do Projeto Chat</button><label>Servidor do Projeto Chat<input value={serverUrlDraft} onChange={(event) => setServerUrlDraft(event.currentTarget.value)} placeholder="https://chat.seudominio.com" spellCheck={false}/></label><button type="button" className="secondary-button" onClick={() => void testAndSaveServerUrl()} disabled={serverUrlTesting}>{serverUrlTesting ? "Testando..." : "Testar e conectar"}</button>{serverUrlFeedback && <small role="status">{serverUrlFeedback}</small>}<small>Todos os participantes precisam usar o mesmo endereço público HTTPS. Depois da hospedagem, não será necessário Radmin.</small></details>
           <small>Use uma senha exclusiva. Sua conta e seus servidores ficam no servidor central configurado acima.</small>
         </form>
       </div>
@@ -5111,7 +5255,65 @@ function App() {
             disabled={!callActive || serverDeafenedSelf}
           >{deafened ? "🎧̸" : "🎧"}</button>
           <button className="user-action" title="Configurações" onClick={() => setActivePage((page) => page === "settings" ? "chat" : "settings")}>⚙</button>
-          <button className="user-action" title="Sair da conta" onClick={() => void logout()}>⇥</button>
+          <div className="account-menu-anchor" style={{ position: "relative" }}>
+            <button
+              type="button"
+              className="user-action"
+              title="Conta e sessão"
+              aria-label="Abrir menu da conta"
+              aria-expanded={accountMenuOpen}
+              onClick={() => setAccountMenuOpen((open) => !open)}
+            >⋯</button>
+
+            {accountMenuOpen && (
+              <div
+                className="account-menu-popup"
+                role="menu"
+                style={{
+                  position: "absolute",
+                  right: 0,
+                  bottom: "calc(100% + 10px)",
+                  width: 235,
+                  padding: 8,
+                  display: "grid",
+                  gap: 5,
+                  backgroundColor: settings.theme === "light" ? "#ffffff" : settings.theme === "darker" ? "#101116" : "#20232c",
+                  color: settings.theme === "light" ? "#252a34" : "#f2f4f8",
+                  border: "1px solid rgba(140,150,170,.35)",
+                  borderRadius: 12,
+                  boxShadow: "0 16px 40px rgba(0,0,0,.4)",
+                  zIndex: 9999
+                }}
+              >
+                <div style={{ padding: "8px 10px", display: "grid", gap: 3, borderBottom: "1px solid rgba(140,150,170,.25)" }}>
+                  <strong>{account?.displayName || account?.username || "Minha conta"}</strong>
+                  <small>@{account?.username || ""}</small>
+                </div>
+
+                <button type="button" role="menuitem"
+                  style={{ width: "100%", textAlign: "left", padding: "10px", border: 0, borderRadius: 8, background: "transparent", color: "inherit", cursor: "pointer", font: "inherit" }}
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    setActivePage("settings");
+                  }}
+                >Meu perfil e configurações</button>
+
+                <button type="button" role="menuitem"
+                  style={{ width: "100%", textAlign: "left", padding: "10px", border: 0, borderRadius: 8, background: "transparent", color: "inherit", cursor: "pointer", font: "inherit" }}
+                  onClick={() => {
+                    if (window.confirm("Deseja trocar de conta? Você voltará à tela de login.")) void logout();
+                  }}
+                >Trocar de conta</button>
+
+                <button type="button" role="menuitem"
+                  style={{ width: "100%", textAlign: "left", padding: "10px", border: 0, borderRadius: 8, background: "transparent", color: "#ef9292", cursor: "pointer", font: "inherit" }}
+                  onClick={() => {
+                    if (window.confirm("Deseja sair do Projeto Chat?")) void logout();
+                  }}
+                >Sair do Projeto Chat</button>
+              </div>
+            )}
+          </div>
         </div>
       </aside>
 
@@ -5413,7 +5615,7 @@ function App() {
 
             <section className="settings-card server-connection-settings-card">
               <div className="settings-card-heading"><div><h2>Conexão do servidor central</h2><p>Contas, comunidades e mensagens ficam na instância escolhida; todos os seus amigos devem usar o mesmo endereço.</p></div><span className="settings-card-icon">⌁</span></div>
-              <label className="field-label">Endereço atual<input className="settings-input" value={serverUrlDraft} onChange={(event) => setServerUrlDraft(event.currentTarget.value)} spellCheck={false} placeholder="https://chat.seudominio.com"/></label>
+              <label className="field-label">Endereço atual<input className="settings-input" value={serverUrlDraft} onChange={(event) => setServerUrlDraft(event.currentTarget.value)} spellCheck={false} placeholder="https://projeto-chat-api.onrender.com"/></label><button type="button" className="text-button" onClick={() => setServerUrlDraft("https://projeto-chat-api.onrender.com")}>Restaurar endereço oficial</button>
               <button type="button" className="secondary-button" onClick={() => void testAndSaveServerUrl()} disabled={serverUrlTesting}>{serverUrlTesting ? "Testando conexão..." : "Testar e trocar servidor"}</button>
               {serverUrlFeedback && <p className="settings-feedback" role="status">{serverUrlFeedback}</p>}
               <small>Ao trocar o servidor, o aplicativo reinicia e pede login novamente. Todos os seus amigos precisam usar o mesmo endereço HTTPS para compartilhar contas, mensagens e comunidades.</small>
@@ -5457,7 +5659,7 @@ function App() {
               <small className="field-hint profile-bio-counter">{profileBioDraft.length}/240 caracteres</small>
               <label className="field-label profile-status-label" htmlFor="profile-status">Status</label>
               <select id="profile-status" className="settings-input settings-select" value={profileStatus} onChange={(event) => setProfileStatus(event.currentTarget.value as Account["status"])}><option value="online">Online</option><option value="idle">Ausente</option><option value="dnd">Não perturbe</option><option value="invisible">Invisível</option></select>
-              <div className="profile-save-row"><button className="primary-button" onClick={() => void saveProfile()}>Salvar perfil</button><button className="secondary-button" onClick={() => void logout()}>Sair da conta</button></div>
+              <div className="profile-save-row"><button className="primary-button" onClick={() => void saveProfile()}>Salvar perfil</button><button type="button" className="secondary-button" onClick={() => { if (window.confirm("Deseja sair da conta?")) void logout(); }}>Sair da conta</button></div>
               {profileFeedback && <p className="settings-feedback">{profileFeedback}</p>}
               <p className="field-hint">Foto e banner aceitam PNG, JPG ou WEBP de até 5 MB. A descrição aceita até 240 caracteres. Nome, fotos, descrição e status ficam salvos no servidor desta instalação.</p>
             </section>

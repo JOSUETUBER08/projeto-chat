@@ -1,6 +1,6 @@
 {
   "name": "@projeto-chat/desktop",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "private": true,
   "type": "module",
   "main": "electron/main.cjs",
@@ -12,19 +12,19 @@
   },
   "devDependencies": {
     "@projeto-chat/shared": "0.2.0",
+    "@sapphi-red/web-noise-suppressor": "0.4.2",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",
     "concurrently": "^9.2.1",
     "electron": "45.7.0",
     "electron-builder": "^26.0.0",
-    "typescript": "^5.9.3",
-    "vite": "^7.0.0",
-    "wait-on": "^8.0.5",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "socket.io-client": "^4.8.4",
-    "@sapphi-red/web-noise-suppressor": "0.4.2"
+    "typescript": "^5.9.3",
+    "vite": "^7.0.0",
+    "wait-on": "^8.0.5"
   },
   "build": {
     "appId": "br.com.projetochat.desktop",

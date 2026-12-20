@@ -1,6 +1,10 @@
 const { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, session } = require("electron");
 const path = require("node:path");
 
+// Permite que chamadas e sons recebidos sejam reproduzidos
+// mesmo quando a negociação WebRTC termina fora do clique inicial.
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
 const pendingDisplaySources = new Map();
 let mainWindow = null;
 const pendingDeepLinks = [];

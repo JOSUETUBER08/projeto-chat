@@ -106,8 +106,12 @@ Faça o primeiro teste com duas contas em computadores diferentes, usando redes 
 
 ## Contas por e-mail e recuperação de senha
 
-A partir da atualização de autenticação, novos cadastros exigem confirmação do endereço de e-mail. Configure `WEB_APP_URL`, `RESEND_API_KEY` e `EMAIL_FROM` no arquivo `.env` do servidor de produção. O remetente precisa usar um domínio verificado no Resend. Não coloque a chave no frontend.
+A API envia confirmação de cadastro, novo link de confirmação e recuperação de senha pelo provedor definido em EMAIL_PROVIDER. Em produção, configure também WEB_APP_URL com o endereço HTTPS público do site e EMAIL_FROM com o endereço do remetente.
 
-Em ambiente local (`NODE_ENV` diferente de `production`), se o envio de e-mail não estiver configurado, a API devolve um link de teste para confirmação ou redefinição. Esse comportamento de desenvolvimento não ocorre em produção.
+Para Gmail, defina EMAIL_PROVIDER=gmail, GMAIL_SMTP_USER com a conta remetente e GMAIL_APP_PASSWORD com uma senha de app criada nessa conta. O endereço em EMAIL_FROM precisa ser o mesmo da conta SMTP. Use somente a senha de app, nunca a senha normal do Google; mantenha-a nas variáveis protegidas do servidor e não no frontend. O Gmail exige verificação em duas etapas para criar senhas de app.
+
+Como alternativa, defina EMAIL_PROVIDER=resend, RESEND_API_KEY e um EMAIL_FROM cujo domínio esteja verificado no Resend. Não coloque a chave no frontend.
+
+Em ambiente local, se NODE_ENV for diferente de production e o envio de e-mail não estiver configurado, a API devolve um link de teste para confirmação ou redefinição. Esse comportamento de desenvolvimento não ocorre em produção.
 
 Contas antigas sem e-mail continuam aceitando login pelo nome de usuário. Para atualizar contas antigas com e-mail, será necessário um fluxo separado de adicionar e confirmar e-mail após a autenticação.

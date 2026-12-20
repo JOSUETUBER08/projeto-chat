@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import nodemailer from "nodemailer";
 import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { createServer } from "node:http";
@@ -872,8 +873,12 @@ function isValidEmail(value: string) {
 }
 
 function accountEmailConfiguration() {
+  const provider = process.env.EMAIL_PROVIDER?.trim().toLowerCase() || "resend";
   const apiKey = process.env.RESEND_API_KEY?.trim() ?? "";
+  const gmailUser = process.env.GMAIL_SMTP_USER?.trim() ?? "";
+  const gmailAppPassword = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "") ?? "";
   const from = process.env.EMAIL_FROM?.trim() ?? "";
+  const fromAddress = from.match(/<([^<>]+)>/)?.[1]?.trim() ?? from;
   const webAppUrl = process.env.WEB_APP_URL?.trim().replace(/\/+$/, "") ?? "";
   let secureWebAppUrl = false;
   try {
@@ -882,7 +887,12 @@ function accountEmailConfiguration() {
   } catch {
     secureWebAppUrl = false;
   }
-  return { apiKey, from, webAppUrl, ready: Boolean(apiKey && from && webAppUrl && secureWebAppUrl) };
+  const providerReady = provider === "resend"
+    ? Boolean(apiKey)
+    : provider === "gmail"
+      ? Boolean(gmailUser && gmailAppPassword && fromAddress.toLowerCase() === gmailUser.toLowerCase())
+      : false;
+  return { provider, apiKey, gmailUser, gmailAppPassword, from, webAppUrl, ready: Boolean(providerReady && from && webAppUrl && secureWebAppUrl) };
 }
 
 function accountActionUrl(pathname: string, token: string) {
@@ -897,6 +907,30 @@ function accountActionUrl(pathname: string, token: string) {
 async function sendAccountEmail(to: string, subject: string, text: string, html: string) {
   const config = accountEmailConfiguration();
   if (!config.ready) throw new Error("Serviço de e-mail não configurado.");
+
+  if (config.provider === "gmail") {
+    const transporter = nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 587,
+      secure: false,
+      requireTLS: true,
+      connectionTimeout: 12_000,
+      greetingTimeout: 12_000,
+      socketTimeout: 12_000,
+      auth: { user: config.gmailUser, pass: config.gmailAppPassword }
+    });
+    try {
+      await transporter.sendMail({ from: config.from, to, subject, text, html });
+    } catch {
+      console.error("[email] Gmail SMTP recusou o envio.");
+      throw new Error("Não foi possível enviar o e-mail agora.");
+    } finally {
+      transporter.close();
+    }
+    return;
+  }
+
+  if (config.provider !== "resend") throw new Error("Provedor de e-mail inválido.");
   const response = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {

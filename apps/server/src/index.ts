@@ -877,6 +877,8 @@ function accountEmailConfiguration() {
   const apiKey = process.env.RESEND_API_KEY?.trim() ?? "";
   const gmailUser = process.env.GMAIL_SMTP_USER?.trim() ?? "";
   const gmailAppPassword = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "") ?? "";
+  const googleAppsScriptUrl = process.env.GOOGLE_APPS_SCRIPT_URL?.trim() ?? "";
+  const googleAppsScriptKey = process.env.GOOGLE_APPS_SCRIPT_KEY?.trim() ?? "";
   const from = process.env.EMAIL_FROM?.trim() ?? "";
   const fromAddress = from.match(/<([^<>]+)>/)?.[1]?.trim() ?? from;
   const webAppUrl = process.env.WEB_APP_URL?.trim().replace(/\/+$/, "") ?? "";
@@ -887,12 +889,34 @@ function accountEmailConfiguration() {
   } catch {
     secureWebAppUrl = false;
   }
+  let validGoogleAppsScriptUrl = false;
+  try {
+    const parsed = new URL(googleAppsScriptUrl);
+    validGoogleAppsScriptUrl =
+      parsed.protocol === "https:" &&
+      parsed.hostname === "script.google.com" &&
+      /^\/macros\/s\/[^/]+\/exec\/?$/.test(parsed.pathname);
+  } catch {
+    validGoogleAppsScriptUrl = false;
+  }
   const providerReady = provider === "resend"
     ? Boolean(apiKey)
     : provider === "gmail"
       ? Boolean(gmailUser && gmailAppPassword && fromAddress.toLowerCase() === gmailUser.toLowerCase())
-      : false;
-  return { provider, apiKey, gmailUser, gmailAppPassword, from, webAppUrl, ready: Boolean(providerReady && from && webAppUrl && secureWebAppUrl) };
+      : provider === "apps_script"
+        ? Boolean(validGoogleAppsScriptUrl && googleAppsScriptKey)
+        : false;
+  return {
+    provider,
+    apiKey,
+    gmailUser,
+    gmailAppPassword,
+    googleAppsScriptUrl,
+    googleAppsScriptKey,
+    from,
+    webAppUrl,
+    ready: Boolean(providerReady && from && webAppUrl && secureWebAppUrl)
+  };
 }
 
 function accountActionUrl(pathname: string, token: string) {
@@ -936,6 +960,56 @@ async function sendAccountEmail(to: string, subject: string, text: string, html:
     } finally {
       transporter.close();
     }
+    return;
+  }
+
+  if (config.provider === "apps_script") {
+    let responseStatus = 0;
+    let responseContentType = "";
+    let responseText = "";
+
+    try {
+      const appsScriptResponse = await fetch(config.googleAppsScriptUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          key: config.googleAppsScriptKey,
+          to,
+          subject,
+          text,
+          html
+        }),
+        signal: AbortSignal.timeout(30_000)
+      });
+
+      responseStatus = appsScriptResponse.status;
+      responseContentType = appsScriptResponse.headers.get("content-type") ?? "";
+      responseText = await appsScriptResponse.text();
+    } catch (error: unknown) {
+      const errorName = error instanceof Error ? error.name : "Unknown";
+      console.error("[email] Falha de conexão com o Google Apps Script:", { error: errorName });
+      throw new Error("Não foi possível enviar o e-mail agora.");
+    }
+
+    let result: { ok?: boolean; error?: string };
+    try {
+      result = JSON.parse(responseText) as { ok?: boolean; error?: string };
+    } catch {
+      console.error("[email] Resposta inválida do Google Apps Script:", {
+        httpStatus: responseStatus,
+        contentType: responseContentType
+      });
+      throw new Error("Não foi possível enviar o e-mail agora.");
+    }
+
+    if (responseStatus < 200 || responseStatus >= 300 || result.ok !== true) {
+      console.error("[email] Google Apps Script recusou o envio:", {
+        httpStatus: responseStatus,
+        error: typeof result.error === "string" ? result.error.slice(0, 200) : "Unknown"
+      });
+      throw new Error("Não foi possível enviar o e-mail agora.");
+    }
+
     return;
   }
 

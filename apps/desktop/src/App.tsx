@@ -1378,6 +1378,8 @@ function App() {
   const [loadingScreenSources, setLoadingScreenSources] = useState(false);
   const [registeringScreenSource, setRegisteringScreenSource] = useState(false);
   const [screenShareError, setScreenShareError] = useState("");
+  const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
+  const [updateNoticeDismissed, setUpdateNoticeDismissed] = useState(false);
 
   const settingsRef = useRef(settings);
   const friendsRef = useRef<Account[]>(friends);
@@ -1448,6 +1450,30 @@ function App() {
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+
+  useEffect(() => {
+    const desktop = window.desktop;
+    if (!desktop?.getUpdateStatus || !desktop.onUpdateStatus) return;
+
+    let mounted = true;
+    const applyUpdateStatus = (status: DesktopUpdateStatus) => {
+      if (!mounted) return;
+      setUpdateStatus(status);
+      if (status.status === "available" || status.status === "downloading" || status.status === "downloaded") {
+        setUpdateNoticeDismissed(false);
+      }
+    };
+
+    const unsubscribe = desktop.onUpdateStatus(applyUpdateStatus);
+    void desktop.getUpdateStatus().then(applyUpdateStatus).catch((error) => {
+      console.warn("Não foi possível ler o status do atualizador:", error);
+    });
+
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     if (!callActive) {
@@ -5242,6 +5268,29 @@ function App() {
 
   return (
     <div className="app-shell" data-theme={settings.theme}>
+      {updateStatus && !updateNoticeDismissed && ["available", "downloading", "downloaded"].includes(updateStatus.status) && (
+        <div className="desktop-update-notice" role="status" aria-live="polite">
+          <div className="desktop-update-notice-copy">
+            <strong>{updateStatus.status === "downloaded" ? "Atualização pronta para instalar" : "Nova atualização do Projeto Chat"}</strong>
+            <span>
+              {updateStatus.status === "downloaded"
+                ? `A versão ${updateStatus.version ?? "nova"} foi baixada. Reinicie para atualizar.`
+                : updateStatus.status === "downloading"
+                  ? `Baixando a versão ${updateStatus.version ?? "nova"}: ${updateStatus.percent ?? 0}%`
+                  : updateStatus.message ?? `A versão ${updateStatus.version ?? "nova"} está disponível. O download começará automaticamente.`}
+            </span>
+            {updateStatus.status === "downloading" && (
+              <div className="desktop-update-progress"><span style={{ width: `${updateStatus.percent ?? 0}%` }} /></div>
+            )}
+          </div>
+          {updateStatus.status === "downloaded" && (
+            <button type="button" className="desktop-update-install" onClick={() => void window.desktop?.installUpdate?.()}>
+              Reiniciar e atualizar
+            </button>
+          )}
+          <button type="button" className="desktop-update-dismiss" aria-label="Dispensar aviso de atualização" onClick={() => setUpdateNoticeDismissed(true)}>×</button>
+        </div>
+      )}
       <aside className="server-rail" aria-label="Servidores">
         <button type="button" className="brand-mark" title="Projeto Chat · Amigos" onClick={() => { setActiveDmUser(null); setActiveGroup(null); setSelectedServer(null); setHomeTab("add"); setActivePage("chat"); }}><img src="./mascot.webp" alt="Mascote do Projeto Chat" /></button>
         <button type="button" className={`server-icon home-server-icon ${!selectedServer && activePage === "chat" ? "active" : ""}`} title="Mensagens diretas e amigos" onClick={() => { setActiveDmUser(null); setActiveGroup(null); setSelectedServer(null); setHomeTab("add"); setActivePage("chat"); }}>☻</button>

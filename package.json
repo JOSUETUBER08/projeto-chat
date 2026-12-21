@@ -1,8 +1,8 @@
 {
   "name": "projeto-chat",
-  "version": "0.25.0",
+  "version": "0.28.0",
   "private": true,
-  "description": "Aplicativo de comunicação e ferramentas para criadores - versão 0.25.0",
+  "description": "Aplicativo de comunicação e ferramentas para criadores - versão 0.28.0",
   "workspaces": [
     "apps/*",
     "packages/*"

@@ -541,11 +541,11 @@ function DownloadPage({ onBack }: { onBack: () => void }) {
       </div>
       <a
         className="button button-primary button-large download-cta"
-        href="https://github.com/JOSUETUBER08/projeto-chat/releases/download/0.27.0/Projeto.Chat.Setup.0.27.0.exe"
+        href="https://github.com/JOSUETUBER08/projeto-chat/releases/download/0.28.0/Projeto.Chat.Setup.0.28.0.exe"
       >
         Baixar para Windows <span aria-hidden="true">↓</span>
       </a>
-      <p className="download-version">Versão 0.27.0 disponível · Windows 10/11 · 64 bits</p>
+      <p className="download-version">Versão 0.28.0 disponível · Windows 10/11 · 64 bits</p>
       <div className="download-note">
         <b>Antes de instalar</b>
         <span>Feche o Projeto Chat antes de executar o instalador. O Windows pode exibir um aviso de editor desconhecido porque o aplicativo ainda não possui assinatura digital.</span>

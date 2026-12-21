@@ -5756,11 +5756,14 @@ function App() {
               <span className="call-participant-total">{Object.keys(remotePeers).length + 1} conectado(s)</span>
             </div>
 
-            <div className="call-audio-sinks" aria-hidden="true">
-              {Object.entries(remotePeers).map(([peerId, peer]) => <span key={peerId}>
-                <RemoteAudioPlayer stream={peer.stream} muted={microphoneTestActive || deafened || mutedUserIds.includes(peer.userId) || peer.serverMuted || peer.serverDeafened} volume={Math.min(300, settings.headphoneVolume * getRemotePeerVolume(peer.userId) / 100)} />
-                      </span>)}
-            </div>
+            {Object.entries(remotePeers).map(([peerId, peer]) => (
+              <RemoteAudioPlayer
+                key={peerId}
+                stream={peer.stream}
+                muted={microphoneTestActive || deafened || mutedUserIds.includes(peer.userId) || peer.serverMuted || peer.serverDeafened}
+                volume={Math.min(300, settings.headphoneVolume * getRemotePeerVolume(peer.userId) / 100)}
+              />
+            ))}
 
             {hasCallVideo && (
               <div className="call-video-grid">

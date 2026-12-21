@@ -2772,14 +2772,22 @@ function App() {
     };
 
     peerConnection.ontrack = (event) => {
-      const isScreenTrack = event.transceiver === screenVideoTransceiver;
+      const transceiverIndex = peerConnection.getTransceivers().indexOf(event.transceiver);
+      const screenMid = screenVideoTransceiver.mid;
+      const isScreenTrack = event.track.kind === "video" && (
+        event.transceiver === screenVideoTransceiver
+        || (screenMid !== null && event.transceiver.mid === screenMid)
+        || transceiverIndex === 3
+      );
       const targetStream = isScreenTrack ? remoteScreenStream : remoteStream;
       console.info("[webrtc:track]", {
         peer: displayName,
         kind: event.track.kind,
         state: event.track.readyState,
+        muted: event.track.muted,
         mid: event.transceiver.mid,
-        screen: isScreenTrack
+        transceiverIndex,
+        route: isScreenTrack ? "screen" : event.track.kind === "video" ? "camera" : "voice"
       });
       const refreshRemoteTrackState = () => {
         setRemotePeers((current) => {

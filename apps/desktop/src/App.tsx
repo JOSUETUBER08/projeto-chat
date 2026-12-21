@@ -1169,9 +1169,12 @@ function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStrea
     let source: MediaStreamAudioSourceNode | null = null;
     let gain: GainNode | null = null;
     let activeTrack: MediaStreamTrack | null = null;
+    let removeActiveTrackListeners: (() => void) | null = null;
     let disposed = false;
 
     const disconnectSource = () => {
+      removeActiveTrackListeners?.();
+      removeActiveTrackListeners = null;
       if (source) {
         try { source.disconnect(); } catch { /* já desconectado */ }
       }
@@ -1190,6 +1193,18 @@ function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStrea
         console.warn("O áudio remoto aguarda a liberação do dispositivo de saída:", error);
       });
     };
+
+    const unlockAudioOutput = () => {
+      resumeContext();
+      const fallback = fallbackAudioRef.current;
+      if (fallback?.srcObject && fallback.paused) {
+        void fallback.play().catch((error) => {
+          console.warn("O áudio remoto ainda aguarda a interação do usuário:", error);
+        });
+      }
+    };
+    window.addEventListener("pointerdown", unlockAudioOutput);
+    window.addEventListener("keydown", unlockAudioOutput);
 
     const attachAudioTrack = () => {
       if (disposed) return;
@@ -1216,8 +1231,17 @@ function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStrea
         contextRef.current = context;
         gainRef.current = gain;
 
-        track.addEventListener("unmute", resumeContext);
-        track.addEventListener("ended", attachAudioTrack, { once: true });
+        const handleTrackUnmute = () => resumeContext();
+        const handleTrackEnded = () => {
+          disconnectSource();
+          attachAudioTrack();
+        };
+        track.addEventListener("unmute", handleTrackUnmute);
+        track.addEventListener("ended", handleTrackEnded, { once: true });
+        removeActiveTrackListeners = () => {
+          track.removeEventListener("unmute", handleTrackUnmute);
+          track.removeEventListener("ended", handleTrackEnded);
+        };
         console.info("[audio:remote] Faixa conectada à saída de áudio.", {
           trackId: track.id,
           state: track.readyState,
@@ -1248,14 +1272,14 @@ function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStrea
 
     stream.addEventListener("addtrack", attachAudioTrack);
     stream.addEventListener("removetrack", handleRemoveTrack);
-    stream.getAudioTracks().forEach((track) => track.addEventListener("unmute", resumeContext));
     attachAudioTrack();
 
     return () => {
       disposed = true;
+      window.removeEventListener("pointerdown", unlockAudioOutput);
+      window.removeEventListener("keydown", unlockAudioOutput);
       stream.removeEventListener("addtrack", attachAudioTrack);
       stream.removeEventListener("removetrack", handleRemoveTrack);
-      stream.getAudioTracks().forEach((track) => track.removeEventListener("unmute", resumeContext));
       disconnectSource();
       contextRef.current = null;
       if (context) void context.close().catch(() => undefined);

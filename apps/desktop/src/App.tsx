@@ -1149,6 +1149,13 @@ function SharedScreenViewer({ stream, label, onClose }: { stream: MediaStream; l
     return () => { video.pause(); video.srcObject = null; };
   }, [stream]);
 
+  useEffect(() => {
+    const track = stream.getVideoTracks()[0];
+    const handleEnded = () => onClose();
+    track?.addEventListener("ended", handleEnded, { once: true });
+    return () => track?.removeEventListener("ended", handleEnded);
+  }, [stream, onClose]);
+
   return (
     <div className="shared-screen-viewer-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="shared-screen-viewer" role="dialog" aria-modal="true" aria-label={label}>
@@ -5091,10 +5098,9 @@ function App() {
       // O loopback embutido do Electron captura a mistura geral do Windows.
       // Até existir captura nativa isolada por processo (WASAPI), não enviamos áudio.
       if (settingsRef.current.shareSystemAudio) updateSettings({ shareSystemAudio: false });
-      if (window.desktop?.selectDisplaySource && selectedScreenSourceId) {
-        const accepted = await window.desktop.selectDisplaySource(selectedScreenSourceId);
-        if (!accepted) throw new Error("A fonte de compartilhamento mudou. Atualize a lista e selecione novamente.");
-      }
+      // A fonte já foi registrada por selectScreenSource(). Não faça outra
+      // chamada IPC assíncrona antes de getDisplayMedia: isso pode consumir
+      // a ativação do clique necessária para iniciar a captura de tela.
       const screenStream = await navigator.mediaDevices.getDisplayMedia({
         video: {
           width: { ideal: dimensions.width },

@@ -144,6 +144,12 @@ type AppSettings = {
   transmissionMuted: boolean;
   speakingIndicatorColor: string;
 };
+function hasReceivingVideo(stream: MediaStream | null | undefined) {
+  return Boolean(stream?.getVideoTracks().some((track) =>
+    track.readyState === "live" && track.enabled && !track.muted
+  ));
+}
+
 function clampMixerVolume(value: number) {
   return Math.max(0, Math.min(300, Math.round(Number.isFinite(value) ? value : 100)));
 }
@@ -168,7 +174,7 @@ type GroupSummary = { id: string; name: string; ownerId: string; channelId: stri
 type IncomingCall = { callId: string; fromUserId: string; fromDisplayName: string; mode: CallMode };
 type OutgoingCall = { callId: string; toUserId: string; toDisplayName: string; mode: CallMode };
 type PeerSummary = { peerId: string; userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted?: boolean; deafened?: boolean; serverMuted?: boolean; serverDeafened?: boolean; handRaised?: boolean; stageSpeaker?: boolean };
-type RemotePeer = { userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted: boolean; deafened: boolean; serverMuted: boolean; serverDeafened: boolean; handRaised?: boolean; stageSpeaker?: boolean; stream: MediaStream; screenStream: MediaStream; screenAudioStream: MediaStream };
+type RemotePeer = { userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted: boolean; deafened: boolean; serverMuted: boolean; serverDeafened: boolean; handRaised?: boolean; stageSpeaker?: boolean; stream: MediaStream; screenStream: MediaStream };
 type CallParticipantMenuData = { userId: string; displayName: string; username?: string; friendCode?: string; avatarData?: string; x: number; y: number };
 type ServerContextMenuData = { serverId: string; x: number; y: number };
 type ServerMemberContextMenuData = { serverId: string; memberId: string; x: number; y: number };
@@ -807,12 +813,56 @@ function VideoTile({ stream, label, avatarUrl, muted = false, self = false, peer
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.srcObject = stream;
-    void video.play().catch(() => undefined);
-    return () => { video.srcObject = null; };
-  }, [stream]);
+    let disposed = false;
+    const trackListeners = new Map<MediaStreamTrack, () => void>();
 
-  const hasVideo = stream.getVideoTracks().some((track) => track.readyState === "live" && track.enabled);
+    const tryPlay = () => {
+      if (disposed || video.srcObject !== stream) return;
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+        void video.play().catch((error) => {
+          console.warn(`Não foi possível reproduzir o vídeo de ${label}:`, error);
+        });
+      }
+    };
+    const watchTrack = (track: MediaStreamTrack) => {
+      if (trackListeners.has(track)) return;
+      const handleTrackChange = () => tryPlay();
+      track.addEventListener("unmute", handleTrackChange);
+      track.addEventListener("mute", handleTrackChange);
+      track.addEventListener("ended", handleTrackChange);
+      trackListeners.set(track, () => {
+        track.removeEventListener("unmute", handleTrackChange);
+        track.removeEventListener("mute", handleTrackChange);
+        track.removeEventListener("ended", handleTrackChange);
+      });
+    };
+    const handleAddTrack = (event: MediaStreamTrackEvent) => {
+      watchTrack(event.track);
+      tryPlay();
+    };
+
+    video.srcObject = stream;
+    video.muted = muted || peerMuted;
+    video.playsInline = true;
+    video.addEventListener("loadedmetadata", tryPlay);
+    video.addEventListener("canplay", tryPlay);
+    stream.addEventListener("addtrack", handleAddTrack);
+    stream.getTracks().forEach(watchTrack);
+    tryPlay();
+
+    return () => {
+      disposed = true;
+      video.removeEventListener("loadedmetadata", tryPlay);
+      video.removeEventListener("canplay", tryPlay);
+      stream.removeEventListener("addtrack", handleAddTrack);
+      trackListeners.forEach((cleanup) => cleanup());
+      trackListeners.clear();
+      video.pause();
+      video.srcObject = null;
+    };
+  }, [stream, muted, peerMuted, label]);
+
+  const hasVideo = hasReceivingVideo(stream);
   return (
     <div className={`video-tile ${self ? "self-video-tile" : ""} ${speaking ? "speaking" : ""}`} style={{ "--speaking-color": speakingColor } as CSSProperties} onClick={(event) => { if (!self) onOpenMenu?.(event); }} onContextMenu={(event) => { if (!self && onOpenMenu) { event.preventDefault(); onOpenMenu(event); } }}>
       <video ref={videoRef} autoPlay playsInline muted={muted || peerMuted} />
@@ -1084,69 +1134,168 @@ function ImageCropModal({
 }
 
 function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStream; muted: boolean; volume?: number }) {
-  const audioRef = useRef<HTMLAudioElement>(null);
+  const fallbackAudioRef = useRef<HTMLAudioElement>(null);
   const gainRef = useRef<GainNode | null>(null);
   const contextRef = useRef<AudioContext | null>(null);
+  const mutedRef = useRef(muted);
   const volumeRef = useRef(volume);
-  useEffect(() => { volumeRef.current = volume; }, [volume]);
+
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
+    mutedRef.current = muted;
+    volumeRef.current = volume;
+    const context = contextRef.current;
+    const gain = gainRef.current;
+    if (context && gain) {
+      gain.gain.setTargetAtTime(
+        muted ? 0 : clampMixerVolume(volume) / 100,
+        context.currentTime,
+        0.035
+      );
+    }
+    const fallback = fallbackAudioRef.current;
+    if (fallback) {
+      fallback.muted = muted;
+      fallback.volume = Math.min(1, clampMixerVolume(volume) / 100);
+    }
+  }, [muted, volume]);
+
+  useEffect(() => {
     let context: AudioContext | null = null;
-    let graphReady = false;
-    const attachAudioGraph = () => {
-      if (graphReady || !stream.getAudioTracks().some((track) => track.readyState === "live")) return;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let gain: GainNode | null = null;
+    let activeTrack: MediaStreamTrack | null = null;
+    let disposed = false;
+
+    const disconnectSource = () => {
+      if (source) {
+        try { source.disconnect(); } catch { /* já desconectado */ }
+      }
+      if (gain) {
+        try { gain.disconnect(); } catch { /* já desconectado */ }
+      }
+      source = null;
+      gain = null;
+      activeTrack = null;
+      gainRef.current = null;
+    };
+
+    const resumeContext = () => {
+      if (!context || disposed || context.state === "running") return;
+      void context.resume().catch((error) => {
+        console.warn("O áudio remoto aguarda a liberação do dispositivo de saída:", error);
+      });
+    };
+
+    const attachAudioTrack = () => {
+      if (disposed) return;
+      const track = stream.getAudioTracks().find((item) => item.readyState === "live");
+      if (!track) return;
+
+      if (activeTrack?.id === track.id && source && gain) {
+        resumeContext();
+        return;
+      }
+
+      disconnectSource();
       try {
-        context = new AudioContext({ latencyHint: "interactive" });
-        const source = context.createMediaStreamSource(stream);
-        const gain = context.createGain();
-        const destination = context.createMediaStreamDestination();
-        gain.gain.value = clampMixerVolume(volumeRef.current) / 100;
+        context ??= new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
+        source = context.createMediaStreamSource(new MediaStream([track]));
+        gain = context.createGain();
+        gain.gain.value = mutedRef.current ? 0 : clampMixerVolume(volumeRef.current) / 100;
         source.connect(gain);
-        gain.connect(destination);
-        audio.srcObject = destination.stream;
-        gainRef.current = gain;
+
+        // A saída do Web Audio vai direto aos alto-falantes. Não passa mais por
+        // uma faixa virtual/MediaStreamDestination nem por um <audio> escondido.
+        gain.connect(context.destination);
+        activeTrack = track;
         contextRef.current = context;
-        graphReady = true;
-        void context.resume().catch(() => undefined);
-        void audio.play().catch((error) => console.warn("Áudio remoto aguardando interação do usuário:", error));
+        gainRef.current = gain;
+
+        track.addEventListener("unmute", resumeContext);
+        track.addEventListener("ended", attachAudioTrack, { once: true });
+        console.info("[audio:remote] Faixa conectada à saída de áudio.", {
+          trackId: track.id,
+          state: track.readyState,
+          contextState: context.state
+        });
+        resumeContext();
       } catch (error) {
-        console.warn("Não foi possível aplicar o volume avançado ao áudio remoto:", error);
-        audio.srcObject = stream;
-        void audio.play().catch(() => undefined);
+        console.error("Falha no áudio remoto via Web Audio; usando reprodução nativa:", error);
+        disconnectSource();
+        const fallback = fallbackAudioRef.current;
+        if (fallback) {
+          fallback.srcObject = stream;
+          fallback.muted = mutedRef.current;
+          fallback.volume = Math.min(1, clampMixerVolume(volumeRef.current) / 100);
+          void fallback.play().catch((playError) => {
+            console.error("A reprodução nativa do áudio remoto também falhou:", playError);
+          });
+        }
       }
     };
-    stream.addEventListener("addtrack", attachAudioGraph);
-    attachAudioGraph();
+
+    const handleRemoveTrack = () => {
+      if (activeTrack && !stream.getAudioTracks().some((track) => track.id === activeTrack?.id)) {
+        disconnectSource();
+      }
+      attachAudioTrack();
+    };
+
+    stream.addEventListener("addtrack", attachAudioTrack);
+    stream.addEventListener("removetrack", handleRemoveTrack);
+    stream.getAudioTracks().forEach((track) => track.addEventListener("unmute", resumeContext));
+    attachAudioTrack();
+
     return () => {
-      stream.removeEventListener("addtrack", attachAudioGraph);
-      audio.pause();
-      audio.srcObject = null;
-      gainRef.current = null;
+      disposed = true;
+      stream.removeEventListener("addtrack", attachAudioTrack);
+      stream.removeEventListener("removetrack", handleRemoveTrack);
+      stream.getAudioTracks().forEach((track) => track.removeEventListener("unmute", resumeContext));
+      disconnectSource();
       contextRef.current = null;
       if (context) void context.close().catch(() => undefined);
+      const fallback = fallbackAudioRef.current;
+      if (fallback) {
+        fallback.pause();
+        fallback.srcObject = null;
+      }
     };
   }, [stream]);
-  useEffect(() => {
-    const gain = gainRef.current;
-    const context = contextRef.current;
-    if (gain && context) gain.gain.setTargetAtTime(clampMixerVolume(volume) / 100, context.currentTime, 0.035);
-  }, [volume]);
-  useEffect(() => {
-    if (audioRef.current) audioRef.current.muted = muted;
-  }, [muted]);
-  return <audio ref={audioRef} autoPlay playsInline muted={muted} className="remote-audio-sink" aria-hidden="true" />;
-}
 
+  return <audio ref={fallbackAudioRef} autoPlay playsInline muted={muted} className="remote-audio-sink" aria-hidden="true" />;
+}
 function SharedScreenViewer({ stream, label, onClose }: { stream: MediaStream; label: string; onClose: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    let disposed = false;
+    const tryPlay = () => {
+      if (disposed || video.srcObject !== stream) return;
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+        void video.play().catch((error) => console.warn("Não foi possível reproduzir a tela compartilhada:", error));
+      }
+    };
+    const tracks = stream.getVideoTracks();
+    const handleTrackReady = () => tryPlay();
     video.srcObject = stream;
-    void video.play().catch((error) => console.warn("Não foi possível reproduzir a tela compartilhada:", error));
-    return () => { video.pause(); video.srcObject = null; };
+    video.muted = true;
+    video.playsInline = true;
+    video.addEventListener("loadedmetadata", tryPlay);
+    video.addEventListener("canplay", tryPlay);
+    stream.addEventListener("addtrack", tryPlay);
+    tracks.forEach((track) => track.addEventListener("unmute", handleTrackReady));
+    tryPlay();
+    return () => {
+      disposed = true;
+      video.removeEventListener("loadedmetadata", tryPlay);
+      video.removeEventListener("canplay", tryPlay);
+      stream.removeEventListener("addtrack", tryPlay);
+      tracks.forEach((track) => track.removeEventListener("unmute", handleTrackReady));
+      video.pause();
+      video.srcObject = null;
+    };
   }, [stream]);
 
   useEffect(() => {
@@ -1443,7 +1592,6 @@ function App() {
   const socketRef = useRef<Socket | null>(null);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const iceServersRef = useRef<RTCIceServer[]>([{ urls: "stun:stun.l.google.com:19302" }]);
-  const screenAudioSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const cameraVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const screenVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const peerMediaSetupRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -2558,14 +2706,12 @@ function App() {
     });
 
     const audioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
-    const screenAudioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
     const cameraVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
     const screenVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
 
     const localStream = localStreamRef.current;
     const mediaSetup = Promise.all([
       audioTransceiver.sender.replaceTrack(localStream?.getAudioTracks()[0] ?? null),
-      screenAudioTransceiver.sender.replaceTrack(screenStreamRef.current?.getAudioTracks()[0] ?? null),
       cameraVideoTransceiver.sender.replaceTrack(localStream?.getVideoTracks()[0] ?? null),
       screenVideoTransceiver.sender.replaceTrack(screenStreamRef.current?.getVideoTracks()[0] ?? null)
     ]).then(async () => {
@@ -2574,16 +2720,14 @@ function App() {
     peerMediaSetupRef.current.set(peerId, mediaSetup);
     void mediaSetup.catch((error) => console.error("[webrtc] Falha ao preparar as faixas de mídia:", error));
 
-    screenAudioSendersRef.current.set(peerConnection, screenAudioTransceiver.sender);
     cameraVideoSendersRef.current.set(peerConnection, cameraVideoTransceiver.sender);
     screenVideoSendersRef.current.set(peerConnection, screenVideoTransceiver.sender);
 
     const remoteStream = new MediaStream();
     const remoteScreenStream = new MediaStream();
-    const remoteScreenAudioStream = new MediaStream();
     setRemotePeers((current) => ({
       ...current,
-      [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream, screenAudioStream: remoteScreenAudioStream }
+      [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream }
     }));
 
     peerConnection.onicecandidate = (event) => {
@@ -2597,16 +2741,14 @@ function App() {
 
     peerConnection.ontrack = (event) => {
       const targetStream = event.transceiver === screenAudioTransceiver
-        ? remoteScreenAudioStream
-        : event.transceiver === screenVideoTransceiver
-          ? remoteScreenStream
-          : remoteStream;
+        ? remoteScreenStream
+        : remoteStream;
       console.info("[webrtc:track]", {
         peer: displayName,
         kind: event.track.kind,
         state: event.track.readyState,
         mid: event.transceiver.mid,
-        screen: event.transceiver === screenVideoTransceiver || event.transceiver === screenAudioTransceiver
+        screen: event.transceiver === screenVideoTransceiver
       });
       event.track.addEventListener("unmute", () => {
         console.info(`[webrtc:track] Faixa ${event.track.kind} liberada por ${displayName}.`);
@@ -2617,7 +2759,7 @@ function App() {
       if (!targetStream.getTracks().some((track) => track.id === event.track.id)) targetStream.addTrack(event.track);
       setRemotePeers((current) => ({
         ...current,
-        [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream, screenAudioStream: remoteScreenAudioStream }
+        [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream }
       }));
     };
 
@@ -2815,7 +2957,6 @@ function App() {
       const peerConnection = peerConnectionsRef.current.get(payload.peerId);
       peerConnection?.close();
       if (peerConnection) {
-        screenAudioSendersRef.current.delete(peerConnection);
         cameraVideoSendersRef.current.delete(peerConnection);
         screenVideoSendersRef.current.delete(peerConnection);
       }
@@ -4913,7 +5054,6 @@ function App() {
     setPttPressed(false);
     peerConnectionsRef.current.forEach((peerConnection) => peerConnection.close());
     peerConnectionsRef.current.clear();
-    screenAudioSendersRef.current.clear();
     cameraVideoSendersRef.current.clear();
     screenVideoSendersRef.current.clear();
     peerMediaSetupRef.current.clear();
@@ -5086,7 +5226,6 @@ function App() {
 
     const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
       await screenVideoSendersRef.current.get(peerConnection)?.replaceTrack(null);
-      await screenAudioSendersRef.current.get(peerConnection)?.replaceTrack(null);
     });
     await Promise.allSettled(replacements);
     setLocalScreenPreview(null);
@@ -5138,13 +5277,11 @@ function App() {
       const screenTrack = screenStream.getVideoTracks()[0];
       if (!screenTrack) throw new Error("Nenhuma tela foi selecionada.");
       screenStreamRef.current = screenStream;
-      const systemAudioTrack = screenStream.getAudioTracks()[0] ?? null;
 
       const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
         const screenVideoSender = screenVideoSendersRef.current.get(peerConnection);
         await screenVideoSender?.replaceTrack(screenTrack);
         if (screenVideoSender) await configureScreenVideoSender(screenVideoSender, quality, frameRate);
-        await screenAudioSendersRef.current.get(peerConnection)?.replaceTrack(systemAudioTrack);
       });
       await Promise.all(replacements);
 
@@ -5615,8 +5752,7 @@ function App() {
             <div className="call-audio-sinks" aria-hidden="true">
               {Object.entries(remotePeers).map(([peerId, peer]) => <span key={peerId}>
                 <RemoteAudioPlayer stream={peer.stream} muted={microphoneTestActive || deafened || mutedUserIds.includes(peer.userId) || peer.serverMuted || peer.serverDeafened} volume={Math.min(300, settings.headphoneVolume * getRemotePeerVolume(peer.userId) / 100)} />
-                <RemoteAudioPlayer stream={peer.screenAudioStream} muted={deafened || settings.transmissionMuted} volume={settings.transmissionVolume} />
-              </span>)}
+                      </span>)}
             </div>
 
             {hasCallVideo && (

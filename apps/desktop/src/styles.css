@@ -1493,7 +1493,7 @@ button:disabled { cursor: not-allowed; }
 .call-participant-indicator { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #47c68c; box-shadow: 0 0 0 3px #47c68c18; }
 .call-participant-indicator.muted { background: #e16f7a; box-shadow: 0 0 0 3px #e16f7a18; }
 .call-participants-empty { padding: 8px 2px; color: var(--muted, #9299a8); font-size: 9px; }
-.remote-audio-sink { display: none; }
+.remote-audio-sink { position: fixed; left: -10000px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .call-stage .call-video-grid { max-width: 920px; margin: 4px auto 8px; }
 .call-stage .call-control-dock { margin-top: 10px; }
 .app-shell[data-theme="light"] .call-title-line strong, .app-shell[data-theme="light"] .call-participant-label strong { color: #303543; }
@@ -1920,8 +1920,6 @@ button:disabled { cursor: not-allowed; }
 
 /* Projeto Chat 0.16.0 — mixagem de chamadas, reações e respostas */
 /* O indicador de voz ativa foi atualizado na 0.17.0 para usar cor configurável. */
-.call-audio-sinks { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
-.call-audio-sinks > span { display: contents; }
 .participant-volume-control { position: relative; flex: 0 0 auto; }
 .participant-volume-control > summary { width: 25px; height: 25px; display: grid; place-items: center; list-style: none; border-radius: 6px; color: #aab3c4; background: #ffffff0a; cursor: pointer; font-size: 14px; }
 .participant-volume-control > summary::-webkit-details-marker { display: none; }

@@ -1459,7 +1459,7 @@ function App() {
     const applyUpdateStatus = (status: DesktopUpdateStatus) => {
       if (!mounted) return;
       setUpdateStatus(status);
-      if (status.status === "available" || status.status === "downloading" || status.status === "downloaded") {
+      if (status.status === "available" || status.status === "downloaded") {
         setUpdateNoticeDismissed(false);
       }
     };

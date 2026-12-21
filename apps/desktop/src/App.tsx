@@ -1218,7 +1218,7 @@ function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStrea
 
       disconnectSource();
       try {
-        context ??= new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
+        context ??= new AudioContext({ latencyHint: "interactive" });
         source = context.createMediaStreamSource(new MediaStream([track]));
         gain = context.createGain();
         gain.gain.value = mutedRef.current ? 0 : clampMixerVolume(volumeRef.current) / 100;
@@ -2735,6 +2735,9 @@ function App() {
     });
 
     const audioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
+    // Reserva a segunda faixa de áudio usada pelo cliente 0.28.0, mantendo
+    // os mesmos índices de mídia ao conversar com alguém que ainda não atualizou.
+    peerConnection.addTransceiver("audio", { direction: "inactive" });
     const cameraVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
     const screenVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
 

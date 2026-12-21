@@ -402,6 +402,12 @@ button:disabled { cursor: not-allowed; }
 .profile-save-row button { min-width: 100px; }
 .ptt-settings { padding-top: 8px; }
 .ptt-key-input { max-width: 175px; cursor: pointer; text-align: center; color: #c8c1ff; }
+.shared-screen-viewer-backdrop { position: fixed; z-index: 120; inset: 0; display: grid; place-items: center; padding: 22px; background: #05070bdc; backdrop-filter: blur(9px); }
+.shared-screen-viewer { display: flex; flex-direction: column; width: min(1500px, 96vw); max-height: 94vh; overflow: hidden; border: 1px solid #ffffff26; border-radius: 14px; background: #11141b; box-shadow: 0 24px 90px #000b; }
+.shared-screen-viewer header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 8px 14px; color: #e8eaf0; background: #1b1f29; }
+.shared-screen-viewer header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.shared-screen-viewer header button { width: 32px; height: 32px; border: 0; border-radius: 7px; color: #fff; background: #ffffff16; font-size: 22px; cursor: pointer; }
+.shared-screen-viewer video { display: block; width: 100%; height: calc(94vh - 50px); min-height: 0; max-height: calc(94vh - 50px); object-fit: contain; background: #050609; }
 .call-invite-overlay { position: fixed; z-index: 50; inset: 0; display: grid; place-items: center; padding: 20px; background: #07090dc9; backdrop-filter: blur(8px); }
 .call-invite-card { width: min(100%, 340px); display: flex; flex-direction: column; align-items: center; padding: 29px 25px 25px; border: 1px solid #ffffff1a; border-radius: 18px; background: #20232d; box-shadow: 0 20px 65px #0008; text-align: center; }
 .call-invite-avatar { width: 76px; height: 76px; display: grid; place-items: center; margin-bottom: 17px; border-radius: 50%; color: white; background: linear-gradient(145deg, #8274d7, #48416e); font-size: 29px; font-weight: 800; animation: invite-pulse 1.5s ease-out infinite; }

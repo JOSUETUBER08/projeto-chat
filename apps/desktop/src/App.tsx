@@ -1676,7 +1676,7 @@ function App() {
     if (liveGain) {
       const context = liveGain.context;
       if (context.state !== "closed") {
-        if (context.state === "suspended") void context.resume().catch(() => undefined);
+        if (context instanceof AudioContext && context.state === "suspended") void context.resume().catch(() => undefined);
         liveGain.gain.cancelScheduledValues(context.currentTime);
         liveGain.gain.setTargetAtTime(nextGain, context.currentTime, 0.035);
       }
@@ -2686,7 +2686,7 @@ function App() {
 
   useEffect(() => {
     void refreshAudioDevices();
-    void listSoundOverrides().then(setCustomSoundKeys).catch((error) => console.warn("Biblioteca de sons indisponível:", error));
+    void listSoundOverrides().then((keys) => setCustomSoundKeys(keys.filter((key): key is SoundKey => Object.prototype.hasOwnProperty.call(soundFiles, key)))).catch((error) => console.warn("Biblioteca de sons indisponível:", error));
   }, []);
 
   useEffect(() => {
@@ -5802,7 +5802,7 @@ function App() {
 
             {hasCallVideo && (
               <div className="call-video-grid">
-                {hasReceivingVideo(localPreview) && <VideoTile stream={localPreview} label={account?.displayName ?? DISPLAY_NAME} avatarUrl={account?.avatarData} muted self peerMuted={muted || deafened || (settings.pushToTalkEnabled && !pttPressed)} microphoneMuted={muted || (settings.pushToTalkEnabled && !pttPressed)} deafened={deafened} speakingColor={settings.speakingIndicatorColor} />}
+                {localPreview && hasReceivingVideo(localPreview) && <VideoTile stream={localPreview} label={account?.displayName ?? DISPLAY_NAME} avatarUrl={account?.avatarData} muted self peerMuted={muted || deafened || (settings.pushToTalkEnabled && !pttPressed)} microphoneMuted={muted || (settings.pushToTalkEnabled && !pttPressed)} deafened={deafened} speakingColor={settings.speakingIndicatorColor} />}
                 {localScreenPreview && <VideoTile stream={localScreenPreview} label="Sua tela compartilhada" muted self speakingColor={settings.speakingIndicatorColor} />}
                 {Object.entries(remotePeers).flatMap(([peerId, peer]) => [
                   hasReceivingVideo(peer.stream)

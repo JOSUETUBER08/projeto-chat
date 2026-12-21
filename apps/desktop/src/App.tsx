@@ -168,7 +168,7 @@ type GroupSummary = { id: string; name: string; ownerId: string; channelId: stri
 type IncomingCall = { callId: string; fromUserId: string; fromDisplayName: string; mode: CallMode };
 type OutgoingCall = { callId: string; toUserId: string; toDisplayName: string; mode: CallMode };
 type PeerSummary = { peerId: string; userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted?: boolean; deafened?: boolean; serverMuted?: boolean; serverDeafened?: boolean; handRaised?: boolean; stageSpeaker?: boolean };
-type RemotePeer = { userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted: boolean; deafened: boolean; serverMuted: boolean; serverDeafened: boolean; handRaised?: boolean; stageSpeaker?: boolean; stream: MediaStream; screenAudioStream: MediaStream };
+type RemotePeer = { userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted: boolean; deafened: boolean; serverMuted: boolean; serverDeafened: boolean; handRaised?: boolean; stageSpeaker?: boolean; stream: MediaStream; screenStream: MediaStream; screenAudioStream: MediaStream };
 type CallParticipantMenuData = { userId: string; displayName: string; username?: string; friendCode?: string; avatarData?: string; x: number; y: number };
 type ServerContextMenuData = { serverId: string; x: number; y: number };
 type ServerMemberContextMenuData = { serverId: string; memberId: string; x: number; y: number };
@@ -1138,6 +1138,27 @@ function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStrea
   return <audio ref={audioRef} autoPlay playsInline muted={muted} className="remote-audio-sink" aria-hidden="true" />;
 }
 
+function SharedScreenViewer({ stream, label, onClose }: { stream: MediaStream; label: string; onClose: () => void }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.srcObject = stream;
+    void video.play().catch((error) => console.warn("Não foi possível reproduzir a tela compartilhada:", error));
+    return () => { video.pause(); video.srcObject = null; };
+  }, [stream]);
+
+  return (
+    <div className="shared-screen-viewer-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="shared-screen-viewer" role="dialog" aria-modal="true" aria-label={label}>
+        <header><strong>{label}</strong><button type="button" onClick={onClose} aria-label="Fechar visualização">×</button></header>
+        <video ref={videoRef} autoPlay playsInline />
+      </section>
+    </div>
+  );
+}
+
 function MediaVideoPlayer({ src, name, mimeType, onDownload }: { src: string; name: string; mimeType: string; onDownload: () => void }) {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -1319,6 +1340,8 @@ function App() {
   const [callDurationSeconds, setCallDurationSeconds] = useState(0);
   const [remotePeers, setRemotePeers] = useState<Record<string, RemotePeer>>({});
   const [localPreview, setLocalPreview] = useState<MediaStream | null>(null);
+  const [localScreenPreview, setLocalScreenPreview] = useState<MediaStream | null>(null);
+  const [viewingRemoteScreen, setViewingRemoteScreen] = useState<{ peerId: string; stream: MediaStream; label: string } | null>(null);
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   const [serverMutedSelf, setServerMutedSelf] = useState(false);
@@ -1412,6 +1435,8 @@ function App() {
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const iceServersRef = useRef<RTCIceServer[]>([{ urls: "stun:stun.l.google.com:19302" }]);
   const screenAudioSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
+  const cameraVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
+  const screenVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -2499,26 +2524,30 @@ function App() {
     });
 
     const audioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
-    // Reserve a second negotiated audio m-line for optional desktop loopback audio.
     const screenAudioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
-    const videoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
+    const cameraVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
+    const screenVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
 
     const localStream = localStreamRef.current;
     void audioTransceiver.sender.replaceTrack(localStream?.getAudioTracks()[0] ?? null);
     void screenAudioTransceiver.sender.replaceTrack(screenStreamRef.current?.getAudioTracks()[0] ?? null);
+    void cameraVideoTransceiver.sender.replaceTrack(localStream?.getVideoTracks()[0] ?? null);
+    void screenVideoTransceiver.sender.replaceTrack(screenStreamRef.current?.getVideoTracks()[0] ?? null);
     screenAudioSendersRef.current.set(peerConnection, screenAudioTransceiver.sender);
-    const currentVideoTrack = screenStreamRef.current?.getVideoTracks()[0] ?? localStream?.getVideoTracks()[0] ?? null;
-    void videoTransceiver.sender.replaceTrack(currentVideoTrack).then(() => {
-      if (screenStreamRef.current && currentVideoTrack === screenStreamRef.current.getVideoTracks()[0]) {
-        return configureScreenVideoSender(videoTransceiver.sender);
-      }
-    }).catch((error) => console.warn("Não foi possível preparar a faixa de vídeo do participante.", error));
+    cameraVideoSendersRef.current.set(peerConnection, cameraVideoTransceiver.sender);
+    screenVideoSendersRef.current.set(peerConnection, screenVideoTransceiver.sender);
+    if (screenStreamRef.current) {
+      void configureScreenVideoSender(screenVideoTransceiver.sender).catch((error) =>
+        console.warn("Não foi possível preparar a qualidade da tela compartilhada.", error)
+      );
+    }
 
     const remoteStream = new MediaStream();
+    const remoteScreenStream = new MediaStream();
     const remoteScreenAudioStream = new MediaStream();
     setRemotePeers((current) => ({
       ...current,
-      [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenAudioStream: remoteScreenAudioStream }
+      [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream, screenAudioStream: remoteScreenAudioStream }
     }));
 
     peerConnection.onicecandidate = (event) => {
@@ -2531,13 +2560,28 @@ function App() {
     };
 
     peerConnection.ontrack = (event) => {
-      // Keep the second audio transceiver isolated so a screen-share mute/volume
-      // never changes the participant's microphone volume.
-      const targetStream = event.transceiver === screenAudioTransceiver ? remoteScreenAudioStream : remoteStream;
+      const targetStream = event.transceiver === screenAudioTransceiver
+        ? remoteScreenAudioStream
+        : event.transceiver === screenVideoTransceiver
+          ? remoteScreenStream
+          : remoteStream;
+      console.info("[webrtc:track]", {
+        peer: displayName,
+        kind: event.track.kind,
+        state: event.track.readyState,
+        mid: event.transceiver.mid,
+        screen: event.transceiver === screenVideoTransceiver || event.transceiver === screenAudioTransceiver
+      });
+      event.track.addEventListener("unmute", () => {
+        console.info(`[webrtc:track] Faixa ${event.track.kind} liberada por ${displayName}.`);
+      }, { once: true });
+      event.track.addEventListener("ended", () => {
+        setRemotePeers((current) => ({ ...current }));
+      }, { once: true });
       if (!targetStream.getTracks().some((track) => track.id === event.track.id)) targetStream.addTrack(event.track);
       setRemotePeers((current) => ({
         ...current,
-        [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenAudioStream: remoteScreenAudioStream }
+        [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream, screenAudioStream: remoteScreenAudioStream }
       }));
     };
 
@@ -2618,6 +2662,7 @@ function App() {
         if (Array.isArray(rtcConfig.iceServers) && rtcConfig.iceServers.length > 0) {
           iceServersRef.current = rtcConfig.iceServers;
         }
+        console.info(`[rtc] Configuração ICE carregada: ${iceServersRef.current.length} servidor(es); TURN ${rtcConfig.turnConfigured ? "ativo" : "não disponível"}.`);
         if (!rtcConfig.turnConfigured) {
           console.info("Projeto Chat: STUN disponível; configure TURN no servidor central para redes mais restritas.");
         }
@@ -2641,6 +2686,7 @@ function App() {
       void apiRequest<{ iceServers: RTCIceServer[]; turnConfigured: boolean }>("/api/rtc/ice")
         .then((rtcConfig) => {
           if (Array.isArray(rtcConfig.iceServers) && rtcConfig.iceServers.length > 0) iceServersRef.current = rtcConfig.iceServers;
+          console.info(`[rtc] Credenciais ICE renovadas; TURN ${rtcConfig.turnConfigured ? "ativo" : "não disponível"}.`);
         })
         .catch((error) => console.warn("Não foi possível renovar a configuração ICE:", error));
       const dmTarget = activeDmUserRef.current;
@@ -2731,7 +2777,11 @@ function App() {
       if (leavingPeer?.userId) void playMemberEventSound(leavingPeer.userId, "leave");
       const peerConnection = peerConnectionsRef.current.get(payload.peerId);
       peerConnection?.close();
-      if (peerConnection) screenAudioSendersRef.current.delete(peerConnection);
+      if (peerConnection) {
+        screenAudioSendersRef.current.delete(peerConnection);
+        cameraVideoSendersRef.current.delete(peerConnection);
+        screenVideoSendersRef.current.delete(peerConnection);
+      }
       peerConnectionsRef.current.delete(payload.peerId);
       pendingCandidatesRef.current.delete(payload.peerId);
       setRemotePeers((current) => {
@@ -4767,7 +4817,7 @@ function App() {
       setLocalPreview(stream);
       setMuted(!micStartsEnabled);
       setPttPressed(false);
-      setCameraOff(false);
+      setCameraOff(mode !== "video");
       // Mantém a interface em "conectando" até o servidor confirmar call:joined.
       // Assim, a barra não pisca e não mostra "conectado" antes de entrar na sala.
       socketRef.current.emit("call:join", {
@@ -4825,6 +4875,8 @@ function App() {
     peerConnectionsRef.current.forEach((peerConnection) => peerConnection.close());
     peerConnectionsRef.current.clear();
     screenAudioSendersRef.current.clear();
+    cameraVideoSendersRef.current.clear();
+    screenVideoSendersRef.current.clear();
     pendingCandidatesRef.current.clear();
     screenStreamRef.current?.getTracks().forEach((track) => {
       track.onended = null;
@@ -4840,6 +4892,8 @@ function App() {
     microphoneOutputGainRef.current = null;
     setRemotePeers({});
     setLocalPreview(null);
+    setLocalScreenPreview(null);
+    setViewingRemoteScreen(null);
     setCallActive(false);
     setCallPersonalStatus("");
     setMuted(false);
@@ -4923,12 +4977,63 @@ function App() {
     void playSound("headphoneToggle", "unmute");
   }
 
-  function toggleCamera() {
-    const nextCameraOff = !cameraOff;
-    localStreamRef.current?.getVideoTracks().forEach((track) => {
-      track.enabled = !nextCameraOff;
+  async function toggleCamera() {
+    const currentStream = localStreamRef.current;
+    const existingTrack = currentStream?.getVideoTracks()[0] ?? null;
+
+    if (existingTrack) {
+      const nextEnabled = !existingTrack.enabled;
+      existingTrack.enabled = nextEnabled;
+      setCameraOff(!nextEnabled);
+      setLocalPreview(currentStream ?? null);
+      setCallStatus(nextEnabled ? "Câmera ativada." : "Câmera desativada.");
+      return;
+    }
+
+    try {
+      const resolution = settingsRef.current.cameraResolution === "1080p"
+        ? { width: { ideal: 1920 }, height: { ideal: 1080 } }
+        : { width: { ideal: 1280 }, height: { ideal: 720 } };
+      const cameraStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          ...resolution,
+          frameRate: { ideal: 30, max: 30 },
+          ...(settingsRef.current.cameraDeviceId ? { deviceId: { exact: settingsRef.current.cameraDeviceId } } : {})
+        }
+      });
+      const cameraTrack = cameraStream.getVideoTracks()[0];
+      if (!cameraTrack) throw new Error("A câmera não forneceu uma faixa de vídeo.");
+
+      const nextStream = new MediaStream([...(currentStream?.getTracks() ?? []), cameraTrack]);
+      localStreamRef.current = nextStream;
+      setLocalPreview(nextStream);
+      const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
+        await cameraVideoSendersRef.current.get(peerConnection)?.replaceTrack(cameraTrack);
+      });
+      await Promise.all(replacements);
+      setCameraOff(false);
+      setCallStatus("Câmera ativada e transmitindo.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Não foi possível ativar a câmera.";
+      setCallStatus(message);
+      console.error("Falha ao ativar câmera durante a chamada:", error);
+    }
+  }
+
+  function openRemoteScreen() {
+    const entry = Object.entries(remotePeers).find(([, peer]) =>
+      peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")
+    );
+    if (!entry) {
+      setCallStatus("Ninguém está compartilhando a tela neste momento.");
+      return;
+    }
+    setViewingRemoteScreen({
+      peerId: entry[0],
+      stream: entry[1].screenStream,
+      label: `Tela compartilhada por ${entry[1].displayName}`
     });
-    setCameraOff(nextCameraOff);
   }
 
   async function stopScreenShare() {
@@ -4939,26 +5044,14 @@ function App() {
       track.stop();
     });
 
-    const cameraTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
     const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
-      const videoSender = peerConnection.getTransceivers()
-        .find((transceiver) => transceiver.receiver.track.kind === "video")?.sender;
-      await videoSender?.replaceTrack(cameraTrack);
-      if (videoSender && cameraTrack) {
-        try {
-          const parameters = videoSender.getParameters();
-          if (parameters.encodings?.[0]) {
-            parameters.encodings[0].maxBitrate = 8_000_000;
-            parameters.encodings[0].maxFramerate = 60;
-            await videoSender.setParameters(parameters);
-          }
-        } catch { /* O perfil da câmera volta ao controle automático do WebRTC. */ }
-      }
+      await screenVideoSendersRef.current.get(peerConnection)?.replaceTrack(null);
       await screenAudioSendersRef.current.get(peerConnection)?.replaceTrack(null);
     });
     await Promise.allSettled(replacements);
-    setLocalPreview(localStreamRef.current);
+    setLocalScreenPreview(null);
     setScreenSharing(false);
+    setCallStatus("Compartilhamento de tela encerrado.");
     playSound("screenShareEnded");
   }
 
@@ -5009,12 +5102,10 @@ function App() {
       const systemAudioTrack = screenStream.getAudioTracks()[0] ?? null;
 
       const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
-        const videoSender = peerConnection.getTransceivers()
-          .find((transceiver) => transceiver.receiver.track.kind === "video")?.sender;
-        await videoSender?.replaceTrack(screenTrack);
-        if (videoSender) await configureScreenVideoSender(videoSender, quality, frameRate);
-        const systemAudioSender = screenAudioSendersRef.current.get(peerConnection);
-        await systemAudioSender?.replaceTrack(systemAudioTrack);
+        const screenVideoSender = screenVideoSendersRef.current.get(peerConnection);
+        await screenVideoSender?.replaceTrack(screenTrack);
+        if (screenVideoSender) await configureScreenVideoSender(screenVideoSender, quality, frameRate);
+        await screenAudioSendersRef.current.get(peerConnection)?.replaceTrack(systemAudioTrack);
       });
       await Promise.all(replacements);
 
@@ -5025,11 +5116,7 @@ function App() {
       const captureInfo = `${actualWidth}×${actualHeight} · ${actualFps} FPS`;
       const belowRequested = actualWidth < dimensions.width || actualHeight < dimensions.height || actualFps < frameRate;
 
-      const previewTracks = [
-        ...(localStreamRef.current?.getAudioTracks() ?? []),
-        screenTrack
-      ];
-      setLocalPreview(new MediaStream(previewTracks));
+      setLocalScreenPreview(new MediaStream([screenTrack]));
       setScreenSharing(true);
       const audioInfo = " sem áudio do sistema (proteção contra eco e vazamento de outros aplicativos)";
       setCallStatus(`Compartilhando ${captureInfo}${belowRequested ? " (limite detectado pelo dispositivo ou pela conexão)" : ""}${audioInfo}.`);
@@ -5056,6 +5143,14 @@ function App() {
     }
     setActivePage("screen");
   }
+
+  const hasCallVideo = callMode === "video"
+    || screenSharing
+    || Boolean(localPreview?.getVideoTracks().some((track) => track.readyState === "live"))
+    || Object.values(remotePeers).some((peer) =>
+      peer.stream.getVideoTracks().some((track) => track.readyState === "live")
+      || peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")
+    );
 
   if (authState === "checking") {
     return <div className="auth-screen"><div className="auth-card"><div className="auth-brand"><img src="./mascot.webp" alt="Mascote do Projeto Chat" /></div><h1>Conectando à sua conta</h1><p>Verificando sua sessão com segurança...</p></div></div>;
@@ -5214,7 +5309,7 @@ function App() {
         {(callActive || callConnecting) && <div className={`voice-connection-card ${callConnecting ? "is-connecting" : ""}`}>
           <div className="voice-connection-heading"><span className="voice-connection-dot"/><div><strong>{callConnecting ? "Conectando à voz" : "Conectado à voz"}</strong><small>{activeCallVoiceChannel?.name ?? (activeDmUser ? `Chamada com ${activeDmUser.displayName}` : activeGroup?.name ?? "Chamada em andamento")}</small></div></div>
           <div className="voice-connection-actions">
-            {callMode === "video" && <button type="button" className={cameraOff ? "control-off" : ""} onClick={toggleCamera} disabled={!callActive} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}>▣</button>}
+            <button type="button" className={cameraOff ? "control-off" : ""} onClick={() => void toggleCamera()} disabled={!callActive} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}>▣</button>
             <button type="button" onClick={() => screenSharing ? void stopScreenShare() : void handleScreenShareAction()} disabled={!callActive} title={screenSharing ? "Parar compartilhamento de tela" : "Compartilhar tela"}>{screenSharing ? "▣" : "▤"}</button>
             <button type="button" onClick={() => setActivePage("chat")} title="Voltar para a chamada">↗</button>
             <button type="button" className="voice-connection-disconnect" onClick={() => endCall()} title="Desconectar da voz">☎</button>
@@ -5462,33 +5557,24 @@ function App() {
               </span>)}
             </div>
 
-            {(callMode === "video" || screenSharing) && (
+            {hasCallVideo && (
               <div className="call-video-grid">
-                {localPreview && <VideoTile stream={localPreview} label={screenSharing ? "Sua tela" : (account?.displayName ?? DISPLAY_NAME)} avatarUrl={account?.avatarData} muted self peerMuted={muted || deafened || (settings.pushToTalkEnabled && !pttPressed)} microphoneMuted={muted || (settings.pushToTalkEnabled && !pttPressed)} deafened={deafened} speakingColor={settings.speakingIndicatorColor} />}
-                {Object.entries(remotePeers).map(([peerId, peer]) => (
-                  <VideoTile
-                    key={peerId}
-                    stream={peer.stream}
-                    label={peer.displayName}
-                    avatarUrl={peer.avatarData}
-                    muted
-                    peerMuted={mutedUserIds.includes(peer.userId)}
-                    microphoneMuted={peer.microphoneMuted}
-                    deafened={peer.deafened}
-                    speakingColor={settings.speakingIndicatorColor}
-                    onToggleMute={() => toggleRemoteMute(peer.userId)}
-                    canAddFriend={Boolean(peer.userId && !friends.some((friend) => friend.id === peer.userId) && peer.userId !== account?.id)}
-                    onAddFriend={() => void sendFriendRequestTo(peer.friendCode || peer.username || "")}
-                    onBlock={peer.userId ? () => void blockUser({ id: peer.userId, displayName: peer.displayName }) : undefined}
-                    onOpenMenu={(event) => openCallParticipantMenu(peer, event)}
-                  />
-                ))}
+                {localPreview?.getVideoTracks().some((track) => track.readyState === "live") && <VideoTile stream={localPreview} label={account?.displayName ?? DISPLAY_NAME} avatarUrl={account?.avatarData} muted self peerMuted={muted || deafened || (settings.pushToTalkEnabled && !pttPressed)} microphoneMuted={muted || (settings.pushToTalkEnabled && !pttPressed)} deafened={deafened} speakingColor={settings.speakingIndicatorColor} />}
+                {localScreenPreview && <VideoTile stream={localScreenPreview} label="Sua tela compartilhada" muted self speakingColor={settings.speakingIndicatorColor} />}
+                {Object.entries(remotePeers).flatMap(([peerId, peer]) => [
+                  peer.stream.getVideoTracks().some((track) => track.readyState === "live")
+                    ? <VideoTile key={`${peerId}-camera`} stream={peer.stream} label={peer.displayName} avatarUrl={peer.avatarData} muted peerMuted={mutedUserIds.includes(peer.userId)} microphoneMuted={peer.microphoneMuted} deafened={peer.deafened} speakingColor={settings.speakingIndicatorColor} onToggleMute={() => toggleRemoteMute(peer.userId)} canAddFriend={Boolean(peer.userId && !friends.some((friend) => friend.id === peer.userId) && peer.userId !== account?.id)} onAddFriend={() => void sendFriendRequestTo(peer.friendCode || peer.username || "")} onBlock={peer.userId ? () => void blockUser({ id: peer.userId, displayName: peer.displayName }) : undefined} onOpenMenu={(event) => openCallParticipantMenu(peer, event)} />
+                    : null,
+                  peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")
+                    ? <VideoTile key={`${peerId}-screen`} stream={peer.screenStream} label={`Tela de ${peer.displayName}`} muted peerMuted={mutedUserIds.includes(peer.userId)} speakingColor={settings.speakingIndicatorColor} onOpenMenu={(event) => openCallParticipantMenu(peer, event)} />
+                    : null
+                ])}
               </div>
             )}
 
             {callMode === "video" && Object.keys(remotePeers).length > 0 && <div className="call-video-audio-mixer"><strong>Volume individual</strong>{Object.entries(remotePeers).map(([peerId, peer]) => <label className="call-video-volume-row" key={peerId}><span>{peer.displayName}</span><input aria-label={`Volume de ${peer.displayName}`} type="range" min="0" max="300" step="5" value={getRemotePeerVolume(peer.userId)} onChange={(event) => setRemotePeerVolume(peer.userId, Number(event.currentTarget.value))}/><b>{getRemotePeerVolume(peer.userId)}%</b><button type="button" className="text-button" onClick={() => toggleRemoteMute(peer.userId)}>{mutedUserIds.includes(peer.userId) ? "Ativar" : "Mutar"}</button></label>)}</div>}
 
-            {callMode === "audio" && !screenSharing && (
+            {callMode === "audio" && !hasCallVideo && (
               <>
                 <div className="call-participants-heading">PESSOAS CONECTADAS</div>
                 <div className="call-participant-list">
@@ -5514,11 +5600,12 @@ function App() {
             <div className="call-control-dock" aria-label="Controles da chamada">
               {stageCallState.active && <button type="button" className={`call-dock-button ${stageCallState.handRaised ? "sharing-active" : ""}`} onClick={toggleStageHand} title={stageCallState.handRaised ? "Abaixar a mão" : "Pedir para falar no palco"}><span>{stageCallState.handRaised ? "✋" : "✋"}</span><small>{stageCallState.handRaised ? "Mão levantada" : "Levantar mão"}</small></button>}
               <div className="call-dock-tools">
-                {callMode === "video" && <button className={`call-dock-button ${cameraOff ? "control-off" : ""}`} onClick={toggleCamera} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}><span>▣</span><small>{cameraOff ? "Ligar câmera" : "Desligar câmera"}</small></button>}
+                <button className={`call-dock-button ${cameraOff ? "control-off" : ""}`} onClick={() => void toggleCamera()} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}><span>▣</span><small>{cameraOff ? "Ativar câmera" : "Desativar câmera"}</small></button>
                 <button className={`call-dock-button ${screenSharing ? "sharing-active" : ""}`} onClick={() => void handleScreenShareAction()} title={screenSharing ? "Parar compartilhamento" : "Compartilhar tela"}><span>▤</span><small>{screenSharing ? "Parar tela" : "Mostrar tela"}</small></button>
                 <button className={`call-dock-button ${settings.transmissionMuted ? "control-off" : ""}`} onClick={() => updateSettings({ transmissionMuted: !settings.transmissionMuted })} title={settings.transmissionMuted ? "Ativar áudio das transmissões recebidas" : "Silenciar áudio das transmissões recebidas"}><span>{settings.transmissionMuted ? "🔇" : "🔊"}</span><small>{settings.transmissionMuted ? "Ativar tela" : "Mutar tela"}</small></button>
               </div>
               <div className="call-dock-separator" />
+              {Object.values(remotePeers).some((peer) => peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")) && <button className="call-dock-button" onClick={openRemoteScreen} title="Ver a tela compartilhada"><span>▣</span><small>Ver tela</small></button>}
               <button className="call-dock-hangup" onClick={() => endCall()} title="Sair da chamada"><span>☎</span><small>Sair da chamada</small></button>
             </div>
           </section>
@@ -5794,12 +5881,13 @@ function App() {
         {callActive && activePage !== "chat" && (
           <div className="call-control-dock call-control-dock-secondary" aria-label="Controles da chamada">
             <div className="call-dock-tools">
-              {callMode === "video" && <button className={`call-dock-button ${cameraOff ? "control-off" : ""}`} onClick={toggleCamera} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}><span>▣</span><small>{cameraOff ? "Ligar câmera" : "Desligar câmera"}</small></button>}
+              <button className={`call-dock-button ${cameraOff ? "control-off" : ""}`} onClick={() => void toggleCamera()} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}><span>▣</span><small>{cameraOff ? "Ativar câmera" : "Desativar câmera"}</small></button>
               {activePage !== "screen" && <button className="call-dock-button" onClick={() => void handleScreenShareAction()} title="Abrir compartilhamento de tela"><span>▤</span><small>Mostrar tela</small></button>}
               <button className="call-dock-button" onClick={() => setActivePage("chat")} title="Voltar para a conversa"><span>#</span><small>Conversa</small></button>
             </div>
             <div className="call-dock-separator" />
-            <button className="call-dock-hangup" onClick={() => endCall()} title="Sair da chamada"><span>☎</span><small>Sair da chamada</small></button>
+            {Object.values(remotePeers).some((peer) => peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")) && <button className="call-dock-button" onClick={openRemoteScreen} title="Ver a tela compartilhada"><span>▣</span><small>Ver tela</small></button>}
+              <button className="call-dock-hangup" onClick={() => endCall()} title="Sair da chamada"><span>☎</span><small>Sair da chamada</small></button>
           </div>
         )}
       </main>

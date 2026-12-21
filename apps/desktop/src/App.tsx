@@ -1437,6 +1437,7 @@ function App() {
   const screenAudioSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const cameraVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const screenVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
+  const peerMediaSetupRef = useRef<Map<string, Promise<void>>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -2529,18 +2530,20 @@ function App() {
     const screenVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
 
     const localStream = localStreamRef.current;
-    void audioTransceiver.sender.replaceTrack(localStream?.getAudioTracks()[0] ?? null);
-    void screenAudioTransceiver.sender.replaceTrack(screenStreamRef.current?.getAudioTracks()[0] ?? null);
-    void cameraVideoTransceiver.sender.replaceTrack(localStream?.getVideoTracks()[0] ?? null);
-    void screenVideoTransceiver.sender.replaceTrack(screenStreamRef.current?.getVideoTracks()[0] ?? null);
+    const mediaSetup = Promise.all([
+      audioTransceiver.sender.replaceTrack(localStream?.getAudioTracks()[0] ?? null),
+      screenAudioTransceiver.sender.replaceTrack(screenStreamRef.current?.getAudioTracks()[0] ?? null),
+      cameraVideoTransceiver.sender.replaceTrack(localStream?.getVideoTracks()[0] ?? null),
+      screenVideoTransceiver.sender.replaceTrack(screenStreamRef.current?.getVideoTracks()[0] ?? null)
+    ]).then(async () => {
+      if (screenStreamRef.current) await configureScreenVideoSender(screenVideoTransceiver.sender);
+    });
+    peerMediaSetupRef.current.set(peerId, mediaSetup);
+    void mediaSetup.catch((error) => console.error("[webrtc] Falha ao preparar as faixas de mídia:", error));
+
     screenAudioSendersRef.current.set(peerConnection, screenAudioTransceiver.sender);
     cameraVideoSendersRef.current.set(peerConnection, cameraVideoTransceiver.sender);
     screenVideoSendersRef.current.set(peerConnection, screenVideoTransceiver.sender);
-    if (screenStreamRef.current) {
-      void configureScreenVideoSender(screenVideoTransceiver.sender).catch((error) =>
-        console.warn("Não foi possível preparar a qualidade da tela compartilhada.", error)
-      );
-    }
 
     const remoteStream = new MediaStream();
     const remoteScreenStream = new MediaStream();
@@ -2624,6 +2627,7 @@ function App() {
   async function sendOffer(peer: PeerSummary) {
     try {
       const peerConnection = createPeerConnection(peer.peerId, peer.displayName, peer.avatarData, peer.userId, peer.username, peer.friendCode, peer.microphoneMuted, peer.deafened, peer.serverMuted, peer.serverDeafened, peer.handRaised, peer.stageSpeaker);
+      await (peerMediaSetupRef.current.get(peer.peerId) ?? Promise.resolve());
       const offer = await peerConnection.createOffer();
       await peerConnection.setLocalDescription(offer);
       socketRef.current?.emit("webrtc:offer", {
@@ -2782,6 +2786,7 @@ function App() {
         cameraVideoSendersRef.current.delete(peerConnection);
         screenVideoSendersRef.current.delete(peerConnection);
       }
+      peerMediaSetupRef.current.delete(payload.peerId);
       peerConnectionsRef.current.delete(payload.peerId);
       pendingCandidatesRef.current.delete(payload.peerId);
       setRemotePeers((current) => {
@@ -3039,6 +3044,7 @@ function App() {
     connectionSocketInstance.on("webrtc:offer", async ({ from, description }: OfferSignal) => {
       try {
         const peerConnection = createPeerConnection(from, "Participante");
+        await (peerMediaSetupRef.current.get(from) ?? Promise.resolve());
         await peerConnection.setRemoteDescription(new RTCSessionDescription(description));
         await applyPendingCandidates(from, peerConnection);
         const answer = await peerConnection.createAnswer();
@@ -4877,6 +4883,7 @@ function App() {
     screenAudioSendersRef.current.clear();
     cameraVideoSendersRef.current.clear();
     screenVideoSendersRef.current.clear();
+    peerMediaSetupRef.current.clear();
     pendingCandidatesRef.current.clear();
     screenStreamRef.current?.getTracks().forEach((track) => {
       track.onended = null;

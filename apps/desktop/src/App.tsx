@@ -1670,6 +1670,31 @@ function App() {
     localStorage.setItem("projeto-chat-settings", JSON.stringify(settings));
   }, [settings]);
 
+
+  // O processamento do microfone usa Web Audio. Depois de permissões e
+  // carregamento dos filtros, o navegador pode deixar esse contexto suspenso.
+  // Retome-o na próxima interação, sem exigir que a pessoa compartilhe a tela.
+  useEffect(() => {
+    const resumeOutgoingMicrophone = () => {
+      const context = audioProcessingContextRef.current;
+      if (!context || context.state === "closed" || context.state === "running") return;
+      void context.resume().then(() => {
+        if (context.state === "running") {
+          console.info("[audio:local] Contexto do microfone retomado após interação.");
+        }
+      }).catch((error) => {
+        console.warn("[audio:local] Não foi possível retomar o contexto do microfone:", error);
+      });
+    };
+
+    window.addEventListener("pointerdown", resumeOutgoingMicrophone, true);
+    window.addEventListener("keydown", resumeOutgoingMicrophone, true);
+    return () => {
+      window.removeEventListener("pointerdown", resumeOutgoingMicrophone, true);
+      window.removeEventListener("keydown", resumeOutgoingMicrophone, true);
+    };
+  }, []);
+
   useEffect(() => {
     const nextGain = clampMixerVolume(settings.microphoneVolume) / 100;
     const liveGain = microphoneOutputGainRef.current;
@@ -4854,7 +4879,7 @@ function App() {
     setCallPersonalStatus(nextStatus.trim().slice(0, 70));
   }
 
-  function placeFriendCall(friend: Account, mode: CallMode = "audio") {
+  function placeFriendCall(friend: Account) {
     if (!socketRef.current?.connected) { setCallInviteFeedback("Conecte-se ao servidor para chamar alguém."); return; }
     if (callInviteBusyRef.current || activeCallChannelRef.current || incomingCall || outgoingCall) {
       setCallInviteFeedback("Você já tem uma chamada ativa ou pendente. Encerre-a antes de iniciar outra.");
@@ -4868,15 +4893,15 @@ function App() {
     setActiveGroup(null);
     setSelectedServer(null);
     setActivePage("chat");
-    socketRef.current.emit("call:invite", { targetUserId: friend.id, mode });
+    socketRef.current.emit("call:invite", { targetUserId: friend.id, mode: "audio" });
   }
 
-  function inviteFriendToCall(friend: Account, mode: CallMode = "audio") {
+  function inviteFriendToCall(friend: Account) {
     if (activeCallChannelRef.current) {
-      setCallSwitchTarget({ kind: "friend", friend, mode });
+      setCallSwitchTarget({ kind: "friend", friend, mode: "audio" });
       return;
     }
-    placeFriendCall(friend, mode);
+    placeFriendCall(friend);
   }
 
   function requestServerVoiceCall(server: ServerSummary, channel: ServerChannel) {
@@ -4922,7 +4947,7 @@ function App() {
       setActiveGroup(null);
       setSelectedServer(null);
       setActivePage("chat");
-      window.setTimeout(() => placeFriendCall(target.friend, target.mode), 0);
+      window.setTimeout(() => placeFriendCall(target.friend), 0);
     }
   }
 
@@ -5684,7 +5709,7 @@ function App() {
             {homeTab === "add" && <section className="add-friend-home-card"><div className="add-friend-home-copy"><span className="add-friend-home-symbol">＋</span><div><h2>Adicionar amigos</h2><p>Você pode usar o código de amigo ou o nome de usuário.</p></div></div><form className="add-friend-home-form" onSubmit={(event) => { event.preventDefault(); void sendFriendRequest(); }}><input value={friendCodeDraft} onChange={(event) => setFriendCodeDraft(event.currentTarget.value)} placeholder="Ex.: josue_123 ou JOSUE#1234" aria-label="Nome de usuário ou código de amigo"/><button className="primary-button" type="submit" disabled={!friendCodeDraft.trim() || connection !== "connected"}>Enviar pedido</button></form><div className="my-friend-code"><span>Seu código</span><strong>{account?.friendCode ?? "—"}</strong><button type="button" onClick={() => account && void navigator.clipboard?.writeText(account.friendCode)}>Copiar</button></div>{friendFeedback && <p className="home-feedback" role="status">{friendFeedback}</p>}</section>}
             {homeTab === "blocked" && <section className="home-list-card"><div className="home-list-heading"><div><h2>Contas bloqueadas</h2><p>Essas pessoas não podem enviar mensagens privadas, pedidos ou chamadas para você.</p></div><strong>{blockedUsers.length}</strong></div>{blockedUsers.length === 0 ? <div className="home-empty-state">Você não bloqueou ninguém.</div> : blockedUsers.map((blocked) => <div className="home-friend-row" key={blocked.id}><div className="home-friend-avatar">{blocked.avatarData ? <img src={blocked.avatarData} alt=""/> : blocked.displayName.slice(0, 1).toUpperCase()}</div><div className="home-friend-info"><strong>{blocked.displayName}</strong><small>@{blocked.username} · Bloqueado</small></div><div className="home-friend-actions"><button className="secondary-button" onClick={() => void unblockUser(blocked)}>Desbloquear</button></div></div>)}</section>}
             {homeTab === "pending" && <section className="home-list-card"><div className="home-list-heading"><div><h2>Solicitações recebidas</h2><p>Pedidos de amizade esperando sua resposta.</p></div><strong>{incomingFriendRequests.length}</strong></div>{incomingFriendRequests.length === 0 && outgoingFriendRequests.length === 0 ? <div className="home-empty-state">Você não tem solicitações pendentes.</div> : <>{incomingFriendRequests.map((request) => request.user && <div className="home-friend-row" key={request.id}><div className="home-friend-avatar">{request.user.avatarData ? <img src={request.user.avatarData} alt=""/> : request.user.displayName.slice(0, 1).toUpperCase()}</div><div className="home-friend-info"><strong>{request.user.displayName}</strong><small>@{request.user.username} · enviou um pedido</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => void respondFriendRequest(request.id, true)}>Aceitar</button><button className="secondary-button" onClick={() => void respondFriendRequest(request.id, false)}>Recusar</button></div></div>)}{outgoingFriendRequests.map((request) => request.user && <div className="home-friend-row" key={request.id}><div className="home-friend-avatar">{request.user.avatarData ? <img src={request.user.avatarData} alt=""/> : request.user.displayName.slice(0, 1).toUpperCase()}</div><div className="home-friend-info"><strong>{request.user.displayName}</strong><small>@{request.user.username} · aguardando resposta</small></div><div className="home-friend-actions"><span className="request-pending-chip">Pendente</span></div></div>)}</>}</section>}
-            {(homeTab === "all" || homeTab === "online") && <section className="home-list-card"><div className="home-list-heading"><div><h2>{homeTab === "online" ? "Amigos online" : "Todos os amigos"}</h2><p>Selecione alguém para abrir sua conversa.</p></div><strong>{homeFriends.length}</strong></div>{homeFriends.length === 0 ? <div className="home-empty-state">{homeTab === "online" ? "Nenhum amigo está online agora." : "Sua lista ainda está vazia. Adicione alguém para começar."}</div> : homeFriends.map((friend) => <div className="home-friend-row" key={friend.id}><div className={`home-friend-avatar profile-trigger ${friend.online ? "online" : ""}`} role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<i/></div><div className="home-friend-info"><strong className="profile-trigger" role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.displayName}</strong><small>@{friend.username} · {friend.online ? "Online" : "Offline"}</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => { setActiveDmUser(friend); setHomeTab("all"); }}>Mensagem</button>{friend.online && <button className="secondary-button" onClick={() => inviteFriendToCall(friend, "audio")}>Ligar</button>}</div></div>)}</section>}
+            {(homeTab === "all" || homeTab === "online") && <section className="home-list-card"><div className="home-list-heading"><div><h2>{homeTab === "online" ? "Amigos online" : "Todos os amigos"}</h2><p>Selecione alguém para abrir sua conversa.</p></div><strong>{homeFriends.length}</strong></div>{homeFriends.length === 0 ? <div className="home-empty-state">{homeTab === "online" ? "Nenhum amigo está online agora." : "Sua lista ainda está vazia. Adicione alguém para começar."}</div> : homeFriends.map((friend) => <div className="home-friend-row" key={friend.id}><div className={`home-friend-avatar profile-trigger ${friend.online ? "online" : ""}`} role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<i/></div><div className="home-friend-info"><strong className="profile-trigger" role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.displayName}</strong><small>@{friend.username} · {friend.online ? "Online" : "Offline"}</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => { setActiveDmUser(friend); setHomeTab("all"); }}>Mensagem</button>{friend.online && <button className="secondary-button" onClick={() => inviteFriendToCall(friend)}>Ligar</button>}</div></div>)}</section>}
             {homeTab === "add" && friends.length > 0 && <section className="home-list-card home-recent-card"><div className="home-list-heading"><div><h2>Seus amigos</h2><p>Abra uma conversa com um clique.</p></div><button className="text-button" onClick={() => setHomeTab("all")}>Ver todos</button></div>{friends.slice(0, 4).map((friend) => <div className="home-friend-row" key={friend.id}><div className={`home-friend-avatar ${friend.online ? "online" : ""}`}>{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<i/></div><div className="home-friend-info"><strong>{friend.displayName}</strong><small>@{friend.username} · {friend.online ? "Online" : "Offline"}</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => setActiveDmUser(friend)}>Mensagem</button></div></div>)}</section>}
             <section className="home-create-server-card"><div><span className="home-create-server-icon">✦</span><div><h2>Quer reunir mais pessoas?</h2><p>Crie um servidor para organizar seus amigos ou começar uma comunidade.</p></div></div><button className="primary-button" onClick={createWorkspace}>＋ Criar servidor</button></section>
           </div>
@@ -5898,7 +5923,7 @@ function App() {
           </header>
           <section className="utility-page screen-page">
             <div className="utility-hero"><div className="utility-icon screen-icon">▤</div><div><h1>Compartilhe sua tela</h1><p>Selecione um monitor inteiro ou uma janela específica. A transmissão só começa quando você clicar em compartilhar.</p></div></div>
-            {!callActive && <div className="notice-panel"><div className="notice-symbol">☎</div><div className="notice-copy"><strong>Você ainda não entrou em uma chamada</strong><span>Entre na sala de conversa para que outras pessoas possam assistir à sua transmissão.</span></div><button className="primary-button" onClick={() => activeDmUser ? inviteFriendToCall(activeDmUser, "audio") : void startCall("audio")} disabled={connection !== "connected" || (!activeDmUser && !activeGroup && !selectedServer)}>Entrar em chamada</button></div>}
+            {!callActive && <div className="notice-panel"><div className="notice-symbol">☎</div><div className="notice-copy"><strong>Você ainda não entrou em uma chamada</strong><span>Entre na sala de conversa para que outras pessoas possam assistir à sua transmissão.</span></div><button className="primary-button" onClick={() => activeDmUser ? inviteFriendToCall(activeDmUser) : void startCall("audio")} disabled={connection !== "connected" || (!activeDmUser && !activeGroup && !selectedServer)}>Entrar em chamada</button></div>}
             {callActive && <div className="notice-panel success-panel"><div className="notice-symbol">♫</div><div className="notice-copy"><strong>{settings.pushToTalkEnabled ? "Push-to-Talk está ativo" : muted ? "Você está na chamada com o microfone mutado" : "Você está na chamada com o microfone ativo"}</strong><span>{Object.keys(remotePeers).length} outro(s) participante(s) conectado(s). {deafened ? "Você está ensurdecido." : ""} {activeCallVoiceChannel ? "Os controles de microfone e fone ficam ao lado do seu perfil." : "Use os controles na barra inferior da chamada."}</span></div></div>}
             <div className="screen-share-options">
               <div className="screen-source-tabs" role="tablist" aria-label="Tipo de compartilhamento">
@@ -6015,7 +6040,7 @@ function App() {
                     {cameraPreviewStream ? <button className="danger-button" onClick={stopCameraPreview}>Parar prévia</button> : <button className="primary-button" onClick={() => void startCameraPreview()}>Testar câmera</button>}
                   </div>
                   <p className="field-hint">{cameraStatus}</p>
-                  <p className="field-hint">A câmera e a resolução escolhidas serão usadas na próxima chamada de vídeo.</p>
+                  <p className="field-hint">A câmera e a resolução escolhidas serão usadas quando você ativar a câmera durante uma chamada.</p>
                 </div>
               </div>
             </section>
@@ -6170,7 +6195,7 @@ function App() {
         {friends.map((friend) => <div className="friend-item" key={friend.id}>
           <div className={`friend-avatar profile-trigger ${friend.online ? "friend-online" : ""}`} role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<span className="presence-dot"/></div>
           <button className="friend-main friend-open-dm profile-trigger" onClick={() => openProfilePreview(friend)} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title={`Ver perfil de ${friend.displayName}`}><strong>{friend.displayName}</strong><small>{friend.online ? "Online" : friend.status === "dnd" ? "Não perturbe" : "Offline"}</small></button>
-          <div className="friend-call-actions"><button title="Abrir conversa privada" onClick={() => { setActiveGroup(null); setSelectedServer(null); setActiveDmUser(friend); setActivePage("chat"); }}>✉</button><button disabled={!friend.online} title="Chamada de voz" onClick={() => inviteFriendToCall(friend, "audio")}>☎</button><button disabled={!friend.online} title="Chamada de vídeo" onClick={() => inviteFriendToCall(friend, "video")}>▣</button><details className="friend-more-menu"><summary title="Mais opções">•••</summary><div className="friend-more-popover"><button onClick={() => toggleRemoteMute(friend.id)}>{mutedUserIds.includes(friend.id) ? "Ativar áudio nas chamadas" : "Mutar nas chamadas"}</button><button className="block-option" onClick={() => void blockUser(friend)}>Bloquear</button></div></details></div>
+          <div className="friend-call-actions"><button title="Abrir conversa privada" onClick={() => { setActiveGroup(null); setSelectedServer(null); setActiveDmUser(friend); setActivePage("chat"); }}>✉</button><button disabled={!friend.online} title="Chamada de voz" onClick={() => inviteFriendToCall(friend)}>☎</button><details className="friend-more-menu"><summary title="Mais opções">•••</summary><div className="friend-more-popover"><button onClick={() => toggleRemoteMute(friend.id)}>{mutedUserIds.includes(friend.id) ? "Ativar áudio nas chamadas" : "Mutar nas chamadas"}</button><button className="block-option" onClick={() => void blockUser(friend)}>Bloquear</button></div></details></div>
         </div>)}
         {friends.length === 0 && <div className="members-footer">Adicione amigos usando o nome de usuário ou o código exibido acima.</div>}
         {outgoingFriendRequests.length > 0 && <div className="members-footer">{outgoingFriendRequests.length} solicitação(ões) enviada(s), aguardando resposta.</div>}

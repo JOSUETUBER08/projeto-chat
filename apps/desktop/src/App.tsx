@@ -144,6 +144,12 @@ type AppSettings = {
   transmissionMuted: boolean;
   speakingIndicatorColor: string;
 };
+function hasReceivingVideo(stream: MediaStream | null | undefined) {
+  return Boolean(stream?.getVideoTracks().some((track) =>
+    track.readyState === "live" && track.enabled && !track.muted
+  ));
+}
+
 function clampMixerVolume(value: number) {
   return Math.max(0, Math.min(300, Math.round(Number.isFinite(value) ? value : 100)));
 }
@@ -168,7 +174,7 @@ type GroupSummary = { id: string; name: string; ownerId: string; channelId: stri
 type IncomingCall = { callId: string; fromUserId: string; fromDisplayName: string; mode: CallMode };
 type OutgoingCall = { callId: string; toUserId: string; toDisplayName: string; mode: CallMode };
 type PeerSummary = { peerId: string; userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted?: boolean; deafened?: boolean; serverMuted?: boolean; serverDeafened?: boolean; handRaised?: boolean; stageSpeaker?: boolean };
-type RemotePeer = { userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted: boolean; deafened: boolean; serverMuted: boolean; serverDeafened: boolean; handRaised?: boolean; stageSpeaker?: boolean; stream: MediaStream; screenStream: MediaStream; screenAudioStream: MediaStream };
+type RemotePeer = { userId: string; displayName: string; avatarData?: string; username?: string; friendCode?: string; microphoneMuted: boolean; deafened: boolean; serverMuted: boolean; serverDeafened: boolean; handRaised?: boolean; stageSpeaker?: boolean; stream: MediaStream; screenStream: MediaStream };
 type CallParticipantMenuData = { userId: string; displayName: string; username?: string; friendCode?: string; avatarData?: string; x: number; y: number };
 type ServerContextMenuData = { serverId: string; x: number; y: number };
 type ServerMemberContextMenuData = { serverId: string; memberId: string; x: number; y: number };
@@ -803,16 +809,65 @@ function VideoTile({ stream, label, avatarUrl, muted = false, self = false, peer
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const speaking = useVoiceActivity(stream, !peerMuted && !microphoneMuted && !deafened);
+  const [videoActive, setVideoActive] = useState(() => hasReceivingVideo(stream));
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.srcObject = stream;
-    void video.play().catch(() => undefined);
-    return () => { video.srcObject = null; };
-  }, [stream]);
+    let disposed = false;
+    const trackListeners = new Map<MediaStreamTrack, () => void>();
 
-  const hasVideo = stream.getVideoTracks().some((track) => track.readyState === "live" && track.enabled);
+    const tryPlay = () => {
+      if (disposed || video.srcObject !== stream) return;
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+        void video.play().catch((error) => {
+          console.warn(`Não foi possível reproduzir o vídeo de ${label}:`, error);
+        });
+      }
+    };
+    const watchTrack = (track: MediaStreamTrack) => {
+      if (trackListeners.has(track)) return;
+      const handleTrackChange = () => {
+        setVideoActive(hasReceivingVideo(stream));
+        tryPlay();
+      };
+      track.addEventListener("unmute", handleTrackChange);
+      track.addEventListener("mute", handleTrackChange);
+      track.addEventListener("ended", handleTrackChange);
+      trackListeners.set(track, () => {
+        track.removeEventListener("unmute", handleTrackChange);
+        track.removeEventListener("mute", handleTrackChange);
+        track.removeEventListener("ended", handleTrackChange);
+      });
+    };
+    const handleAddTrack = (event: MediaStreamTrackEvent) => {
+      watchTrack(event.track);
+      setVideoActive(hasReceivingVideo(stream));
+      tryPlay();
+    };
+
+    video.srcObject = stream;
+    video.muted = muted || peerMuted;
+    video.playsInline = true;
+    video.addEventListener("loadedmetadata", tryPlay);
+    video.addEventListener("canplay", tryPlay);
+    stream.addEventListener("addtrack", handleAddTrack);
+    stream.getTracks().forEach(watchTrack);
+    tryPlay();
+
+    return () => {
+      disposed = true;
+      video.removeEventListener("loadedmetadata", tryPlay);
+      video.removeEventListener("canplay", tryPlay);
+      stream.removeEventListener("addtrack", handleAddTrack);
+      trackListeners.forEach((cleanup) => cleanup());
+      trackListeners.clear();
+      video.pause();
+      video.srcObject = null;
+    };
+  }, [stream, muted, peerMuted, label]);
+
+  const hasVideo = videoActive;
   return (
     <div className={`video-tile ${self ? "self-video-tile" : ""} ${speaking ? "speaking" : ""}`} style={{ "--speaking-color": speakingColor } as CSSProperties} onClick={(event) => { if (!self) onOpenMenu?.(event); }} onContextMenu={(event) => { if (!self && onOpenMenu) { event.preventDefault(); onOpenMenu(event); } }}>
       <video ref={videoRef} autoPlay playsInline muted={muted || peerMuted} />
@@ -1084,69 +1139,192 @@ function ImageCropModal({
 }
 
 function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStream; muted: boolean; volume?: number }) {
-  const audioRef = useRef<HTMLAudioElement>(null);
+  const fallbackAudioRef = useRef<HTMLAudioElement>(null);
   const gainRef = useRef<GainNode | null>(null);
   const contextRef = useRef<AudioContext | null>(null);
+  const mutedRef = useRef(muted);
   const volumeRef = useRef(volume);
-  useEffect(() => { volumeRef.current = volume; }, [volume]);
+
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
+    mutedRef.current = muted;
+    volumeRef.current = volume;
+    const context = contextRef.current;
+    const gain = gainRef.current;
+    if (context && gain) {
+      gain.gain.setTargetAtTime(
+        muted ? 0 : clampMixerVolume(volume) / 100,
+        context.currentTime,
+        0.035
+      );
+    }
+    const fallback = fallbackAudioRef.current;
+    if (fallback) {
+      fallback.muted = muted;
+      fallback.volume = Math.min(1, clampMixerVolume(volume) / 100);
+    }
+  }, [muted, volume]);
+
+  useEffect(() => {
     let context: AudioContext | null = null;
-    let graphReady = false;
-    const attachAudioGraph = () => {
-      if (graphReady || !stream.getAudioTracks().some((track) => track.readyState === "live")) return;
-      try {
-        context = new AudioContext({ latencyHint: "interactive" });
-        const source = context.createMediaStreamSource(stream);
-        const gain = context.createGain();
-        const destination = context.createMediaStreamDestination();
-        gain.gain.value = clampMixerVolume(volumeRef.current) / 100;
-        source.connect(gain);
-        gain.connect(destination);
-        audio.srcObject = destination.stream;
-        gainRef.current = gain;
-        contextRef.current = context;
-        graphReady = true;
-        void context.resume().catch(() => undefined);
-        void audio.play().catch((error) => console.warn("Áudio remoto aguardando interação do usuário:", error));
-      } catch (error) {
-        console.warn("Não foi possível aplicar o volume avançado ao áudio remoto:", error);
-        audio.srcObject = stream;
-        void audio.play().catch(() => undefined);
+    let source: MediaStreamAudioSourceNode | null = null;
+    let gain: GainNode | null = null;
+    let activeTrack: MediaStreamTrack | null = null;
+    let removeActiveTrackListeners: (() => void) | null = null;
+    let disposed = false;
+
+    const disconnectSource = () => {
+      removeActiveTrackListeners?.();
+      removeActiveTrackListeners = null;
+      if (source) {
+        try { source.disconnect(); } catch { /* já desconectado */ }
+      }
+      if (gain) {
+        try { gain.disconnect(); } catch { /* já desconectado */ }
+      }
+      source = null;
+      gain = null;
+      activeTrack = null;
+      gainRef.current = null;
+    };
+
+    const resumeContext = () => {
+      if (!context || disposed || context.state === "running") return;
+      void context.resume().catch((error) => {
+        console.warn("O áudio remoto aguarda a liberação do dispositivo de saída:", error);
+      });
+    };
+
+    const unlockAudioOutput = () => {
+      resumeContext();
+      const fallback = fallbackAudioRef.current;
+      if (fallback?.srcObject && fallback.paused) {
+        void fallback.play().catch((error) => {
+          console.warn("O áudio remoto ainda aguarda a interação do usuário:", error);
+        });
       }
     };
-    stream.addEventListener("addtrack", attachAudioGraph);
-    attachAudioGraph();
+    window.addEventListener("pointerdown", unlockAudioOutput);
+    window.addEventListener("keydown", unlockAudioOutput);
+
+    const attachAudioTrack = () => {
+      if (disposed) return;
+      const track = stream.getAudioTracks().find((item) => item.readyState === "live");
+      if (!track) return;
+
+      if (activeTrack?.id === track.id && source && gain) {
+        resumeContext();
+        return;
+      }
+
+      disconnectSource();
+      try {
+        context ??= new AudioContext({ latencyHint: "interactive" });
+        source = context.createMediaStreamSource(new MediaStream([track]));
+        gain = context.createGain();
+        gain.gain.value = mutedRef.current ? 0 : clampMixerVolume(volumeRef.current) / 100;
+        source.connect(gain);
+
+        // A saída do Web Audio vai direto aos alto-falantes. Não passa mais por
+        // uma faixa virtual/MediaStreamDestination nem por um <audio> escondido.
+        gain.connect(context.destination);
+        activeTrack = track;
+        contextRef.current = context;
+        gainRef.current = gain;
+
+        const handleTrackUnmute = () => resumeContext();
+        const handleTrackEnded = () => {
+          disconnectSource();
+          attachAudioTrack();
+        };
+        track.addEventListener("unmute", handleTrackUnmute);
+        track.addEventListener("ended", handleTrackEnded, { once: true });
+        removeActiveTrackListeners = () => {
+          track.removeEventListener("unmute", handleTrackUnmute);
+          track.removeEventListener("ended", handleTrackEnded);
+        };
+        console.info("[audio:remote] Faixa conectada à saída de áudio.", {
+          trackId: track.id,
+          state: track.readyState,
+          contextState: context.state
+        });
+        resumeContext();
+      } catch (error) {
+        console.error("Falha no áudio remoto via Web Audio; usando reprodução nativa:", error);
+        disconnectSource();
+        const fallback = fallbackAudioRef.current;
+        if (fallback) {
+          fallback.srcObject = stream;
+          fallback.muted = mutedRef.current;
+          fallback.volume = Math.min(1, clampMixerVolume(volumeRef.current) / 100);
+          void fallback.play().catch((playError) => {
+            console.error("A reprodução nativa do áudio remoto também falhou:", playError);
+          });
+        }
+      }
+    };
+
+    const handleRemoveTrack = () => {
+      if (activeTrack && !stream.getAudioTracks().some((track) => track.id === activeTrack?.id)) {
+        disconnectSource();
+      }
+      attachAudioTrack();
+    };
+
+    stream.addEventListener("addtrack", attachAudioTrack);
+    stream.addEventListener("removetrack", handleRemoveTrack);
+    attachAudioTrack();
+
     return () => {
-      stream.removeEventListener("addtrack", attachAudioGraph);
-      audio.pause();
-      audio.srcObject = null;
-      gainRef.current = null;
+      disposed = true;
+      window.removeEventListener("pointerdown", unlockAudioOutput);
+      window.removeEventListener("keydown", unlockAudioOutput);
+      stream.removeEventListener("addtrack", attachAudioTrack);
+      stream.removeEventListener("removetrack", handleRemoveTrack);
+      disconnectSource();
       contextRef.current = null;
       if (context) void context.close().catch(() => undefined);
+      const fallback = fallbackAudioRef.current;
+      if (fallback) {
+        fallback.pause();
+        fallback.srcObject = null;
+      }
     };
   }, [stream]);
-  useEffect(() => {
-    const gain = gainRef.current;
-    const context = contextRef.current;
-    if (gain && context) gain.gain.setTargetAtTime(clampMixerVolume(volume) / 100, context.currentTime, 0.035);
-  }, [volume]);
-  useEffect(() => {
-    if (audioRef.current) audioRef.current.muted = muted;
-  }, [muted]);
-  return <audio ref={audioRef} autoPlay playsInline muted={muted} className="remote-audio-sink" aria-hidden="true" />;
-}
 
+  return <audio ref={fallbackAudioRef} autoPlay playsInline muted={muted} className="remote-audio-sink" aria-hidden="true" />;
+}
 function SharedScreenViewer({ stream, label, onClose }: { stream: MediaStream; label: string; onClose: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    let disposed = false;
+    const tryPlay = () => {
+      if (disposed || video.srcObject !== stream) return;
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+        void video.play().catch((error) => console.warn("Não foi possível reproduzir a tela compartilhada:", error));
+      }
+    };
+    const tracks = stream.getVideoTracks();
+    const handleTrackReady = () => tryPlay();
     video.srcObject = stream;
-    void video.play().catch((error) => console.warn("Não foi possível reproduzir a tela compartilhada:", error));
-    return () => { video.pause(); video.srcObject = null; };
+    video.muted = true;
+    video.playsInline = true;
+    video.addEventListener("loadedmetadata", tryPlay);
+    video.addEventListener("canplay", tryPlay);
+    stream.addEventListener("addtrack", tryPlay);
+    tracks.forEach((track) => track.addEventListener("unmute", handleTrackReady));
+    tryPlay();
+    return () => {
+      disposed = true;
+      video.removeEventListener("loadedmetadata", tryPlay);
+      video.removeEventListener("canplay", tryPlay);
+      stream.removeEventListener("addtrack", tryPlay);
+      tracks.forEach((track) => track.removeEventListener("unmute", handleTrackReady));
+      video.pause();
+      video.srcObject = null;
+    };
   }, [stream]);
 
   useEffect(() => {
@@ -1378,6 +1556,8 @@ function App() {
   const [loadingScreenSources, setLoadingScreenSources] = useState(false);
   const [registeringScreenSource, setRegisteringScreenSource] = useState(false);
   const [screenShareError, setScreenShareError] = useState("");
+  const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
+  const [updateNoticeDismissed, setUpdateNoticeDismissed] = useState(false);
 
   const settingsRef = useRef(settings);
   const friendsRef = useRef<Account[]>(friends);
@@ -1441,13 +1621,36 @@ function App() {
   const socketRef = useRef<Socket | null>(null);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const iceServersRef = useRef<RTCIceServer[]>([{ urls: "stun:stun.l.google.com:19302" }]);
-  const screenAudioSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const cameraVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const screenVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const peerMediaSetupRef = useRef<Map<string, Promise<void>>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+
+  useEffect(() => {
+    const desktop = window.desktop;
+    if (!desktop?.getUpdateStatus || !desktop.onUpdateStatus) return;
+
+    let mounted = true;
+    const applyUpdateStatus = (status: DesktopUpdateStatus) => {
+      if (!mounted) return;
+      setUpdateStatus(status);
+      if (status.status === "available" || status.status === "downloaded") {
+        setUpdateNoticeDismissed(false);
+      }
+    };
+
+    const unsubscribe = desktop.onUpdateStatus(applyUpdateStatus);
+    void desktop.getUpdateStatus().then(applyUpdateStatus).catch((error) => {
+      console.warn("Não foi possível ler o status do atualizador:", error);
+    });
+
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     if (!callActive) {
@@ -1467,13 +1670,38 @@ function App() {
     localStorage.setItem("projeto-chat-settings", JSON.stringify(settings));
   }, [settings]);
 
+
+  // O processamento do microfone usa Web Audio. Depois de permissões e
+  // carregamento dos filtros, o navegador pode deixar esse contexto suspenso.
+  // Retome-o na próxima interação, sem exigir que a pessoa compartilhe a tela.
+  useEffect(() => {
+    const resumeOutgoingMicrophone = () => {
+      const context = audioProcessingContextRef.current;
+      if (!context || context.state === "closed" || context.state === "running") return;
+      void context.resume().then(() => {
+        if (context.state === "running") {
+          console.info("[audio:local] Contexto do microfone retomado após interação.");
+        }
+      }).catch((error) => {
+        console.warn("[audio:local] Não foi possível retomar o contexto do microfone:", error);
+      });
+    };
+
+    window.addEventListener("pointerdown", resumeOutgoingMicrophone, true);
+    window.addEventListener("keydown", resumeOutgoingMicrophone, true);
+    return () => {
+      window.removeEventListener("pointerdown", resumeOutgoingMicrophone, true);
+      window.removeEventListener("keydown", resumeOutgoingMicrophone, true);
+    };
+  }, []);
+
   useEffect(() => {
     const nextGain = clampMixerVolume(settings.microphoneVolume) / 100;
     const liveGain = microphoneOutputGainRef.current;
     if (liveGain) {
       const context = liveGain.context;
       if (context.state !== "closed") {
-        if (context.state === "suspended") void context.resume().catch(() => undefined);
+        if (context instanceof AudioContext && context.state === "suspended") void context.resume().catch(() => undefined);
         liveGain.gain.cancelScheduledValues(context.currentTime);
         liveGain.gain.setTargetAtTime(nextGain, context.currentTime, 0.035);
       }
@@ -2483,7 +2711,7 @@ function App() {
 
   useEffect(() => {
     void refreshAudioDevices();
-    void listSoundOverrides().then(setCustomSoundKeys).catch((error) => console.warn("Biblioteca de sons indisponível:", error));
+    void listSoundOverrides().then((keys) => setCustomSoundKeys(keys.filter((key): key is SoundKey => Object.prototype.hasOwnProperty.call(soundFiles, key)))).catch((error) => console.warn("Biblioteca de sons indisponível:", error));
   }, []);
 
   useEffect(() => {
@@ -2532,14 +2760,15 @@ function App() {
     });
 
     const audioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
-    const screenAudioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
+    // Reserva a segunda faixa de áudio usada pelo cliente 0.28.0, mantendo
+    // os mesmos índices de mídia ao conversar com alguém que ainda não atualizou.
+    peerConnection.addTransceiver("audio", { direction: "inactive" });
     const cameraVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
     const screenVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
 
     const localStream = localStreamRef.current;
     const mediaSetup = Promise.all([
       audioTransceiver.sender.replaceTrack(localStream?.getAudioTracks()[0] ?? null),
-      screenAudioTransceiver.sender.replaceTrack(screenStreamRef.current?.getAudioTracks()[0] ?? null),
       cameraVideoTransceiver.sender.replaceTrack(localStream?.getVideoTracks()[0] ?? null),
       screenVideoTransceiver.sender.replaceTrack(screenStreamRef.current?.getVideoTracks()[0] ?? null)
     ]).then(async () => {
@@ -2548,16 +2777,14 @@ function App() {
     peerMediaSetupRef.current.set(peerId, mediaSetup);
     void mediaSetup.catch((error) => console.error("[webrtc] Falha ao preparar as faixas de mídia:", error));
 
-    screenAudioSendersRef.current.set(peerConnection, screenAudioTransceiver.sender);
     cameraVideoSendersRef.current.set(peerConnection, cameraVideoTransceiver.sender);
     screenVideoSendersRef.current.set(peerConnection, screenVideoTransceiver.sender);
 
     const remoteStream = new MediaStream();
     const remoteScreenStream = new MediaStream();
-    const remoteScreenAudioStream = new MediaStream();
     setRemotePeers((current) => ({
       ...current,
-      [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream, screenAudioStream: remoteScreenAudioStream }
+      [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream }
     }));
 
     peerConnection.onicecandidate = (event) => {
@@ -2570,28 +2797,39 @@ function App() {
     };
 
     peerConnection.ontrack = (event) => {
-      const targetStream = event.transceiver === screenAudioTransceiver
-        ? remoteScreenAudioStream
-        : event.transceiver === screenVideoTransceiver
-          ? remoteScreenStream
-          : remoteStream;
+      const transceiverIndex = peerConnection.getTransceivers().indexOf(event.transceiver);
+      const screenMid = screenVideoTransceiver.mid;
+      const isScreenTrack = event.track.kind === "video" && (
+        event.transceiver === screenVideoTransceiver
+        || (screenMid !== null && event.transceiver.mid === screenMid)
+        || transceiverIndex === 3
+      );
+      const targetStream = isScreenTrack ? remoteScreenStream : remoteStream;
       console.info("[webrtc:track]", {
         peer: displayName,
         kind: event.track.kind,
         state: event.track.readyState,
+        muted: event.track.muted,
         mid: event.transceiver.mid,
-        screen: event.transceiver === screenVideoTransceiver || event.transceiver === screenAudioTransceiver
+        transceiverIndex,
+        route: isScreenTrack ? "screen" : event.track.kind === "video" ? "camera" : "voice"
       });
+      const refreshRemoteTrackState = () => {
+        setRemotePeers((current) => {
+          const peer = current[peerId];
+          return peer ? { ...current, [peerId]: { ...peer } } : current;
+        });
+      };
       event.track.addEventListener("unmute", () => {
-        console.info(`[webrtc:track] Faixa ${event.track.kind} liberada por ${displayName}.`);
+        console.info(`[webrtc:track] Faixa ${event.track.kind} liberada por ${displayName} (${isScreenTrack ? "tela" : "câmera/voz"}).`);
+        refreshRemoteTrackState();
       }, { once: true });
-      event.track.addEventListener("ended", () => {
-        setRemotePeers((current) => ({ ...current }));
-      }, { once: true });
+      event.track.addEventListener("mute", refreshRemoteTrackState);
+      event.track.addEventListener("ended", refreshRemoteTrackState, { once: true });
       if (!targetStream.getTracks().some((track) => track.id === event.track.id)) targetStream.addTrack(event.track);
       setRemotePeers((current) => ({
         ...current,
-        [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream, screenAudioStream: remoteScreenAudioStream }
+        [peerId]: { userId, displayName, avatarData, username, friendCode, microphoneMuted, deafened, serverMuted, serverDeafened, handRaised, stageSpeaker, stream: remoteStream, screenStream: remoteScreenStream }
       }));
     };
 
@@ -2789,7 +3027,6 @@ function App() {
       const peerConnection = peerConnectionsRef.current.get(payload.peerId);
       peerConnection?.close();
       if (peerConnection) {
-        screenAudioSendersRef.current.delete(peerConnection);
         cameraVideoSendersRef.current.delete(peerConnection);
         screenVideoSendersRef.current.delete(peerConnection);
       }
@@ -4642,7 +4879,7 @@ function App() {
     setCallPersonalStatus(nextStatus.trim().slice(0, 70));
   }
 
-  function placeFriendCall(friend: Account, mode: CallMode = "audio") {
+  function placeFriendCall(friend: Account) {
     if (!socketRef.current?.connected) { setCallInviteFeedback("Conecte-se ao servidor para chamar alguém."); return; }
     if (callInviteBusyRef.current || activeCallChannelRef.current || incomingCall || outgoingCall) {
       setCallInviteFeedback("Você já tem uma chamada ativa ou pendente. Encerre-a antes de iniciar outra.");
@@ -4656,15 +4893,15 @@ function App() {
     setActiveGroup(null);
     setSelectedServer(null);
     setActivePage("chat");
-    socketRef.current.emit("call:invite", { targetUserId: friend.id, mode });
+    socketRef.current.emit("call:invite", { targetUserId: friend.id, mode: "audio" });
   }
 
-  function inviteFriendToCall(friend: Account, mode: CallMode = "audio") {
+  function inviteFriendToCall(friend: Account) {
     if (activeCallChannelRef.current) {
-      setCallSwitchTarget({ kind: "friend", friend, mode });
+      setCallSwitchTarget({ kind: "friend", friend, mode: "audio" });
       return;
     }
-    placeFriendCall(friend, mode);
+    placeFriendCall(friend);
   }
 
   function requestServerVoiceCall(server: ServerSummary, channel: ServerChannel) {
@@ -4710,7 +4947,7 @@ function App() {
       setActiveGroup(null);
       setSelectedServer(null);
       setActivePage("chat");
-      window.setTimeout(() => placeFriendCall(target.friend, target.mode), 0);
+      window.setTimeout(() => placeFriendCall(target.friend), 0);
     }
   }
 
@@ -4887,7 +5124,6 @@ function App() {
     setPttPressed(false);
     peerConnectionsRef.current.forEach((peerConnection) => peerConnection.close());
     peerConnectionsRef.current.clear();
-    screenAudioSendersRef.current.clear();
     cameraVideoSendersRef.current.clear();
     screenVideoSendersRef.current.clear();
     peerMediaSetupRef.current.clear();
@@ -5036,9 +5272,7 @@ function App() {
   }
 
   function openRemoteScreen() {
-    const entry = Object.entries(remotePeers).find(([, peer]) =>
-      peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")
-    );
+    const entry = Object.entries(remotePeers).find(([, peer]) => hasReceivingVideo(peer.screenStream));
     if (!entry) {
       setCallStatus("Ninguém está compartilhando a tela neste momento.");
       return;
@@ -5060,7 +5294,6 @@ function App() {
 
     const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
       await screenVideoSendersRef.current.get(peerConnection)?.replaceTrack(null);
-      await screenAudioSendersRef.current.get(peerConnection)?.replaceTrack(null);
     });
     await Promise.allSettled(replacements);
     setLocalScreenPreview(null);
@@ -5112,13 +5345,11 @@ function App() {
       const screenTrack = screenStream.getVideoTracks()[0];
       if (!screenTrack) throw new Error("Nenhuma tela foi selecionada.");
       screenStreamRef.current = screenStream;
-      const systemAudioTrack = screenStream.getAudioTracks()[0] ?? null;
 
       const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
         const screenVideoSender = screenVideoSendersRef.current.get(peerConnection);
         await screenVideoSender?.replaceTrack(screenTrack);
         if (screenVideoSender) await configureScreenVideoSender(screenVideoSender, quality, frameRate);
-        await screenAudioSendersRef.current.get(peerConnection)?.replaceTrack(systemAudioTrack);
       });
       await Promise.all(replacements);
 
@@ -5159,10 +5390,9 @@ function App() {
 
   const hasCallVideo = callMode === "video"
     || screenSharing
-    || Boolean(localPreview?.getVideoTracks().some((track) => track.readyState === "live"))
+    || hasReceivingVideo(localPreview)
     || Object.values(remotePeers).some((peer) =>
-      peer.stream.getVideoTracks().some((track) => track.readyState === "live")
-      || peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")
+      hasReceivingVideo(peer.stream) || hasReceivingVideo(peer.screenStream)
     );
 
   if (authState === "checking") {
@@ -5242,6 +5472,29 @@ function App() {
 
   return (
     <div className="app-shell" data-theme={settings.theme}>
+      {updateStatus && !updateNoticeDismissed && ["available", "downloading", "downloaded"].includes(updateStatus.status) && (
+        <div className="desktop-update-notice" role="status" aria-live="polite">
+          <div className="desktop-update-notice-copy">
+            <strong>{updateStatus.status === "downloaded" ? "Atualização pronta para instalar" : "Nova atualização do Projeto Chat"}</strong>
+            <span>
+              {updateStatus.status === "downloaded"
+                ? `A versão ${updateStatus.version ?? "nova"} foi baixada. Reinicie para atualizar.`
+                : updateStatus.status === "downloading"
+                  ? `Baixando a versão ${updateStatus.version ?? "nova"}: ${updateStatus.percent ?? 0}%`
+                  : updateStatus.message ?? `A versão ${updateStatus.version ?? "nova"} está disponível. O download começará automaticamente.`}
+            </span>
+            {updateStatus.status === "downloading" && (
+              <div className="desktop-update-progress"><span style={{ width: `${updateStatus.percent ?? 0}%` }} /></div>
+            )}
+          </div>
+          {updateStatus.status === "downloaded" && (
+            <button type="button" className="desktop-update-install" onClick={() => void window.desktop?.installUpdate?.()}>
+              Reiniciar e atualizar
+            </button>
+          )}
+          <button type="button" className="desktop-update-dismiss" aria-label="Dispensar aviso de atualização" onClick={() => setUpdateNoticeDismissed(true)}>×</button>
+        </div>
+      )}
       <aside className="server-rail" aria-label="Servidores">
         <button type="button" className="brand-mark" title="Projeto Chat · Amigos" onClick={() => { setActiveDmUser(null); setActiveGroup(null); setSelectedServer(null); setHomeTab("add"); setActivePage("chat"); }}><img src="./mascot.webp" alt="Mascote do Projeto Chat" /></button>
         <button type="button" className={`server-icon home-server-icon ${!selectedServer && activePage === "chat" ? "active" : ""}`} title="Mensagens diretas e amigos" onClick={() => { setActiveDmUser(null); setActiveGroup(null); setSelectedServer(null); setHomeTab("add"); setActivePage("chat"); }}>☻</button>
@@ -5456,7 +5709,7 @@ function App() {
             {homeTab === "add" && <section className="add-friend-home-card"><div className="add-friend-home-copy"><span className="add-friend-home-symbol">＋</span><div><h2>Adicionar amigos</h2><p>Você pode usar o código de amigo ou o nome de usuário.</p></div></div><form className="add-friend-home-form" onSubmit={(event) => { event.preventDefault(); void sendFriendRequest(); }}><input value={friendCodeDraft} onChange={(event) => setFriendCodeDraft(event.currentTarget.value)} placeholder="Ex.: josue_123 ou JOSUE#1234" aria-label="Nome de usuário ou código de amigo"/><button className="primary-button" type="submit" disabled={!friendCodeDraft.trim() || connection !== "connected"}>Enviar pedido</button></form><div className="my-friend-code"><span>Seu código</span><strong>{account?.friendCode ?? "—"}</strong><button type="button" onClick={() => account && void navigator.clipboard?.writeText(account.friendCode)}>Copiar</button></div>{friendFeedback && <p className="home-feedback" role="status">{friendFeedback}</p>}</section>}
             {homeTab === "blocked" && <section className="home-list-card"><div className="home-list-heading"><div><h2>Contas bloqueadas</h2><p>Essas pessoas não podem enviar mensagens privadas, pedidos ou chamadas para você.</p></div><strong>{blockedUsers.length}</strong></div>{blockedUsers.length === 0 ? <div className="home-empty-state">Você não bloqueou ninguém.</div> : blockedUsers.map((blocked) => <div className="home-friend-row" key={blocked.id}><div className="home-friend-avatar">{blocked.avatarData ? <img src={blocked.avatarData} alt=""/> : blocked.displayName.slice(0, 1).toUpperCase()}</div><div className="home-friend-info"><strong>{blocked.displayName}</strong><small>@{blocked.username} · Bloqueado</small></div><div className="home-friend-actions"><button className="secondary-button" onClick={() => void unblockUser(blocked)}>Desbloquear</button></div></div>)}</section>}
             {homeTab === "pending" && <section className="home-list-card"><div className="home-list-heading"><div><h2>Solicitações recebidas</h2><p>Pedidos de amizade esperando sua resposta.</p></div><strong>{incomingFriendRequests.length}</strong></div>{incomingFriendRequests.length === 0 && outgoingFriendRequests.length === 0 ? <div className="home-empty-state">Você não tem solicitações pendentes.</div> : <>{incomingFriendRequests.map((request) => request.user && <div className="home-friend-row" key={request.id}><div className="home-friend-avatar">{request.user.avatarData ? <img src={request.user.avatarData} alt=""/> : request.user.displayName.slice(0, 1).toUpperCase()}</div><div className="home-friend-info"><strong>{request.user.displayName}</strong><small>@{request.user.username} · enviou um pedido</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => void respondFriendRequest(request.id, true)}>Aceitar</button><button className="secondary-button" onClick={() => void respondFriendRequest(request.id, false)}>Recusar</button></div></div>)}{outgoingFriendRequests.map((request) => request.user && <div className="home-friend-row" key={request.id}><div className="home-friend-avatar">{request.user.avatarData ? <img src={request.user.avatarData} alt=""/> : request.user.displayName.slice(0, 1).toUpperCase()}</div><div className="home-friend-info"><strong>{request.user.displayName}</strong><small>@{request.user.username} · aguardando resposta</small></div><div className="home-friend-actions"><span className="request-pending-chip">Pendente</span></div></div>)}</>}</section>}
-            {(homeTab === "all" || homeTab === "online") && <section className="home-list-card"><div className="home-list-heading"><div><h2>{homeTab === "online" ? "Amigos online" : "Todos os amigos"}</h2><p>Selecione alguém para abrir sua conversa.</p></div><strong>{homeFriends.length}</strong></div>{homeFriends.length === 0 ? <div className="home-empty-state">{homeTab === "online" ? "Nenhum amigo está online agora." : "Sua lista ainda está vazia. Adicione alguém para começar."}</div> : homeFriends.map((friend) => <div className="home-friend-row" key={friend.id}><div className={`home-friend-avatar profile-trigger ${friend.online ? "online" : ""}`} role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<i/></div><div className="home-friend-info"><strong className="profile-trigger" role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.displayName}</strong><small>@{friend.username} · {friend.online ? "Online" : "Offline"}</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => { setActiveDmUser(friend); setHomeTab("all"); }}>Mensagem</button>{friend.online && <button className="secondary-button" onClick={() => inviteFriendToCall(friend, "audio")}>Ligar</button>}</div></div>)}</section>}
+            {(homeTab === "all" || homeTab === "online") && <section className="home-list-card"><div className="home-list-heading"><div><h2>{homeTab === "online" ? "Amigos online" : "Todos os amigos"}</h2><p>Selecione alguém para abrir sua conversa.</p></div><strong>{homeFriends.length}</strong></div>{homeFriends.length === 0 ? <div className="home-empty-state">{homeTab === "online" ? "Nenhum amigo está online agora." : "Sua lista ainda está vazia. Adicione alguém para começar."}</div> : homeFriends.map((friend) => <div className="home-friend-row" key={friend.id}><div className={`home-friend-avatar profile-trigger ${friend.online ? "online" : ""}`} role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<i/></div><div className="home-friend-info"><strong className="profile-trigger" role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.displayName}</strong><small>@{friend.username} · {friend.online ? "Online" : "Offline"}</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => { setActiveDmUser(friend); setHomeTab("all"); }}>Mensagem</button>{friend.online && <button className="secondary-button" onClick={() => inviteFriendToCall(friend)}>Ligar</button>}</div></div>)}</section>}
             {homeTab === "add" && friends.length > 0 && <section className="home-list-card home-recent-card"><div className="home-list-heading"><div><h2>Seus amigos</h2><p>Abra uma conversa com um clique.</p></div><button className="text-button" onClick={() => setHomeTab("all")}>Ver todos</button></div>{friends.slice(0, 4).map((friend) => <div className="home-friend-row" key={friend.id}><div className={`home-friend-avatar ${friend.online ? "online" : ""}`}>{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<i/></div><div className="home-friend-info"><strong>{friend.displayName}</strong><small>@{friend.username} · {friend.online ? "Online" : "Offline"}</small></div><div className="home-friend-actions"><button className="primary-button" onClick={() => setActiveDmUser(friend)}>Mensagem</button></div></div>)}</section>}
             <section className="home-create-server-card"><div><span className="home-create-server-icon">✦</span><div><h2>Quer reunir mais pessoas?</h2><p>Crie um servidor para organizar seus amigos ou começar uma comunidade.</p></div></div><button className="primary-button" onClick={createWorkspace}>＋ Criar servidor</button></section>
           </div>
@@ -5563,22 +5816,24 @@ function App() {
               <span className="call-participant-total">{Object.keys(remotePeers).length + 1} conectado(s)</span>
             </div>
 
-            <div className="call-audio-sinks" aria-hidden="true">
-              {Object.entries(remotePeers).map(([peerId, peer]) => <span key={peerId}>
-                <RemoteAudioPlayer stream={peer.stream} muted={microphoneTestActive || deafened || mutedUserIds.includes(peer.userId) || peer.serverMuted || peer.serverDeafened} volume={Math.min(300, settings.headphoneVolume * getRemotePeerVolume(peer.userId) / 100)} />
-                <RemoteAudioPlayer stream={peer.screenAudioStream} muted={deafened || settings.transmissionMuted} volume={settings.transmissionVolume} />
-              </span>)}
-            </div>
+            {Object.entries(remotePeers).map(([peerId, peer]) => (
+              <RemoteAudioPlayer
+                key={peerId}
+                stream={peer.stream}
+                muted={microphoneTestActive || deafened || mutedUserIds.includes(peer.userId) || peer.serverMuted || peer.serverDeafened}
+                volume={Math.min(300, settings.headphoneVolume * getRemotePeerVolume(peer.userId) / 100)}
+              />
+            ))}
 
             {hasCallVideo && (
               <div className="call-video-grid">
-                {localPreview?.getVideoTracks().some((track) => track.readyState === "live") && <VideoTile stream={localPreview} label={account?.displayName ?? DISPLAY_NAME} avatarUrl={account?.avatarData} muted self peerMuted={muted || deafened || (settings.pushToTalkEnabled && !pttPressed)} microphoneMuted={muted || (settings.pushToTalkEnabled && !pttPressed)} deafened={deafened} speakingColor={settings.speakingIndicatorColor} />}
+                {localPreview && hasReceivingVideo(localPreview) && <VideoTile stream={localPreview} label={account?.displayName ?? DISPLAY_NAME} avatarUrl={account?.avatarData} muted self peerMuted={muted || deafened || (settings.pushToTalkEnabled && !pttPressed)} microphoneMuted={muted || (settings.pushToTalkEnabled && !pttPressed)} deafened={deafened} speakingColor={settings.speakingIndicatorColor} />}
                 {localScreenPreview && <VideoTile stream={localScreenPreview} label="Sua tela compartilhada" muted self speakingColor={settings.speakingIndicatorColor} />}
                 {Object.entries(remotePeers).flatMap(([peerId, peer]) => [
-                  peer.stream.getVideoTracks().some((track) => track.readyState === "live")
+                  hasReceivingVideo(peer.stream)
                     ? <VideoTile key={`${peerId}-camera`} stream={peer.stream} label={peer.displayName} avatarUrl={peer.avatarData} muted peerMuted={mutedUserIds.includes(peer.userId)} microphoneMuted={peer.microphoneMuted} deafened={peer.deafened} speakingColor={settings.speakingIndicatorColor} onToggleMute={() => toggleRemoteMute(peer.userId)} canAddFriend={Boolean(peer.userId && !friends.some((friend) => friend.id === peer.userId) && peer.userId !== account?.id)} onAddFriend={() => void sendFriendRequestTo(peer.friendCode || peer.username || "")} onBlock={peer.userId ? () => void blockUser({ id: peer.userId, displayName: peer.displayName }) : undefined} onOpenMenu={(event) => openCallParticipantMenu(peer, event)} />
                     : null,
-                  peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")
+                  hasReceivingVideo(peer.screenStream)
                     ? <VideoTile key={`${peerId}-screen`} stream={peer.screenStream} label={`Tela de ${peer.displayName}`} muted peerMuted={mutedUserIds.includes(peer.userId)} speakingColor={settings.speakingIndicatorColor} onOpenMenu={(event) => openCallParticipantMenu(peer, event)} />
                     : null
                 ])}
@@ -5618,7 +5873,7 @@ function App() {
                 <button className={`call-dock-button ${settings.transmissionMuted ? "control-off" : ""}`} onClick={() => updateSettings({ transmissionMuted: !settings.transmissionMuted })} title={settings.transmissionMuted ? "Ativar áudio das transmissões recebidas" : "Silenciar áudio das transmissões recebidas"}><span>{settings.transmissionMuted ? "🔇" : "🔊"}</span><small>{settings.transmissionMuted ? "Ativar tela" : "Mutar tela"}</small></button>
               </div>
               <div className="call-dock-separator" />
-              {Object.values(remotePeers).some((peer) => peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")) && <button className="call-dock-button" onClick={openRemoteScreen} title="Ver a tela compartilhada"><span>▣</span><small>Ver tela</small></button>}
+              {Object.values(remotePeers).some((peer) => hasReceivingVideo(peer.screenStream)) && <button className="call-dock-button" onClick={openRemoteScreen} title="Ver a tela compartilhada"><span>▣</span><small>Ver tela</small></button>}
               <button className="call-dock-hangup" onClick={() => endCall()} title="Sair da chamada"><span>☎</span><small>Sair da chamada</small></button>
             </div>
           </section>
@@ -5668,7 +5923,7 @@ function App() {
           </header>
           <section className="utility-page screen-page">
             <div className="utility-hero"><div className="utility-icon screen-icon">▤</div><div><h1>Compartilhe sua tela</h1><p>Selecione um monitor inteiro ou uma janela específica. A transmissão só começa quando você clicar em compartilhar.</p></div></div>
-            {!callActive && <div className="notice-panel"><div className="notice-symbol">☎</div><div className="notice-copy"><strong>Você ainda não entrou em uma chamada</strong><span>Entre na sala de conversa para que outras pessoas possam assistir à sua transmissão.</span></div><button className="primary-button" onClick={() => activeDmUser ? inviteFriendToCall(activeDmUser, "audio") : void startCall("audio")} disabled={connection !== "connected" || (!activeDmUser && !activeGroup && !selectedServer)}>Entrar em chamada</button></div>}
+            {!callActive && <div className="notice-panel"><div className="notice-symbol">☎</div><div className="notice-copy"><strong>Você ainda não entrou em uma chamada</strong><span>Entre na sala de conversa para que outras pessoas possam assistir à sua transmissão.</span></div><button className="primary-button" onClick={() => activeDmUser ? inviteFriendToCall(activeDmUser) : void startCall("audio")} disabled={connection !== "connected" || (!activeDmUser && !activeGroup && !selectedServer)}>Entrar em chamada</button></div>}
             {callActive && <div className="notice-panel success-panel"><div className="notice-symbol">♫</div><div className="notice-copy"><strong>{settings.pushToTalkEnabled ? "Push-to-Talk está ativo" : muted ? "Você está na chamada com o microfone mutado" : "Você está na chamada com o microfone ativo"}</strong><span>{Object.keys(remotePeers).length} outro(s) participante(s) conectado(s). {deafened ? "Você está ensurdecido." : ""} {activeCallVoiceChannel ? "Os controles de microfone e fone ficam ao lado do seu perfil." : "Use os controles na barra inferior da chamada."}</span></div></div>}
             <div className="screen-share-options">
               <div className="screen-source-tabs" role="tablist" aria-label="Tipo de compartilhamento">
@@ -5785,7 +6040,7 @@ function App() {
                     {cameraPreviewStream ? <button className="danger-button" onClick={stopCameraPreview}>Parar prévia</button> : <button className="primary-button" onClick={() => void startCameraPreview()}>Testar câmera</button>}
                   </div>
                   <p className="field-hint">{cameraStatus}</p>
-                  <p className="field-hint">A câmera e a resolução escolhidas serão usadas na próxima chamada de vídeo.</p>
+                  <p className="field-hint">A câmera e a resolução escolhidas serão usadas quando você ativar a câmera durante uma chamada.</p>
                 </div>
               </div>
             </section>
@@ -5899,7 +6154,7 @@ function App() {
               <button className="call-dock-button" onClick={() => setActivePage("chat")} title="Voltar para a conversa"><span>#</span><small>Conversa</small></button>
             </div>
             <div className="call-dock-separator" />
-            {Object.values(remotePeers).some((peer) => peer.screenStream.getVideoTracks().some((track) => track.readyState === "live")) && <button className="call-dock-button" onClick={openRemoteScreen} title="Ver a tela compartilhada"><span>▣</span><small>Ver tela</small></button>}
+            {Object.values(remotePeers).some((peer) => hasReceivingVideo(peer.screenStream)) && <button className="call-dock-button" onClick={openRemoteScreen} title="Ver a tela compartilhada"><span>▣</span><small>Ver tela</small></button>}
               <button className="call-dock-hangup" onClick={() => endCall()} title="Sair da chamada"><span>☎</span><small>Sair da chamada</small></button>
           </div>
         )}
@@ -5940,7 +6195,7 @@ function App() {
         {friends.map((friend) => <div className="friend-item" key={friend.id}>
           <div className={`friend-avatar profile-trigger ${friend.online ? "friend-online" : ""}`} role="button" tabIndex={0} onClick={() => openProfilePreview(friend)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfilePreview(friend); } }} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title="Ver perfil">{friend.avatarData ? <img src={friend.avatarData} alt=""/> : friend.displayName.slice(0, 1).toUpperCase()}<span className="presence-dot"/></div>
           <button className="friend-main friend-open-dm profile-trigger" onClick={() => openProfilePreview(friend)} onContextMenu={(event) => { event.preventDefault(); openProfilePreview(friend); }} title={`Ver perfil de ${friend.displayName}`}><strong>{friend.displayName}</strong><small>{friend.online ? "Online" : friend.status === "dnd" ? "Não perturbe" : "Offline"}</small></button>
-          <div className="friend-call-actions"><button title="Abrir conversa privada" onClick={() => { setActiveGroup(null); setSelectedServer(null); setActiveDmUser(friend); setActivePage("chat"); }}>✉</button><button disabled={!friend.online} title="Chamada de voz" onClick={() => inviteFriendToCall(friend, "audio")}>☎</button><button disabled={!friend.online} title="Chamada de vídeo" onClick={() => inviteFriendToCall(friend, "video")}>▣</button><details className="friend-more-menu"><summary title="Mais opções">•••</summary><div className="friend-more-popover"><button onClick={() => toggleRemoteMute(friend.id)}>{mutedUserIds.includes(friend.id) ? "Ativar áudio nas chamadas" : "Mutar nas chamadas"}</button><button className="block-option" onClick={() => void blockUser(friend)}>Bloquear</button></div></details></div>
+          <div className="friend-call-actions"><button title="Abrir conversa privada" onClick={() => { setActiveGroup(null); setSelectedServer(null); setActiveDmUser(friend); setActivePage("chat"); }}>✉</button><button disabled={!friend.online} title="Chamada de voz" onClick={() => inviteFriendToCall(friend)}>☎</button><details className="friend-more-menu"><summary title="Mais opções">•••</summary><div className="friend-more-popover"><button onClick={() => toggleRemoteMute(friend.id)}>{mutedUserIds.includes(friend.id) ? "Ativar áudio nas chamadas" : "Mutar nas chamadas"}</button><button className="block-option" onClick={() => void blockUser(friend)}>Bloquear</button></div></details></div>
         </div>)}
         {friends.length === 0 && <div className="members-footer">Adicione amigos usando o nome de usuário ou o código exibido acima.</div>}
         {outgoingFriendRequests.length > 0 && <div className="members-footer">{outgoingFriendRequests.length} solicitação(ões) enviada(s), aguardando resposta.</div>}

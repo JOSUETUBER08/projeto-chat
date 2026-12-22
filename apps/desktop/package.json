@@ -57,6 +57,18 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Projeto Chat"
-    }
+    },
+    "artifactName": "Projeto.Chat.Setup.${version}.${ext}",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "JOSUETUBER08",
+        "repo": "projeto-chat",
+        "releaseType": "release"
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }

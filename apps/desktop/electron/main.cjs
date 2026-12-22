@@ -1,5 +1,6 @@
 const { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, session } = require("electron");
 const path = require("node:path");
+const { autoUpdater } = require("electron-updater");
 
 // Permite que chamadas e sons recebidos sejam reproduzidos
 // mesmo quando a negociação WebRTC termina fora do clique inicial.
@@ -7,6 +8,87 @@ app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 
 const pendingDisplaySources = new Map();
 let mainWindow = null;
+let currentUpdateStatus = {
+  status: "idle",
+  currentVersion: app.getVersion(),
+  version: null,
+  percent: 0,
+  message: ""
+};
+
+function sendUpdateStatus(patch) {
+  currentUpdateStatus = { ...currentUpdateStatus, ...patch, currentVersion: app.getVersion() };
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send("app:update-status", currentUpdateStatus);
+  }
+}
+
+function configureAutoUpdates() {
+  // O instalador Windows usa NSIS, compatível com electron-updater.
+  // Em desenvolvimento, não consulta Releases para evitar avisos durante testes locais.
+  if (!app.isPackaged || process.platform !== "win32") return;
+
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.allowPrerelease = false;
+
+  autoUpdater.on("checking-for-update", () => {
+    sendUpdateStatus({ status: "checking", percent: 0, message: "Procurando atualizações..." });
+  });
+
+  autoUpdater.on("update-available", (info) => {
+    sendUpdateStatus({
+      status: "available",
+      version: info.version,
+      percent: 0,
+      message: `Nova versão ${info.version} encontrada. O download começará automaticamente.`
+    });
+  });
+
+  autoUpdater.on("update-not-available", () => {
+    sendUpdateStatus({ status: "not-available", version: null, percent: 0, message: "" });
+  });
+
+  autoUpdater.on("download-progress", (progress) => {
+    sendUpdateStatus({
+      status: "downloading",
+      percent: Math.max(0, Math.min(100, Math.round(progress.percent || 0))),
+      message: `Baixando a atualização: ${Math.round(progress.percent || 0)}%.`
+    });
+  });
+
+  autoUpdater.on("update-downloaded", (info) => {
+    sendUpdateStatus({
+      status: "downloaded",
+      version: info.version,
+      percent: 100,
+      message: `A versão ${info.version} está pronta para instalar.`
+    });
+  });
+
+  autoUpdater.on("error", (error) => {
+    console.error("Falha ao verificar/baixar atualização:", error);
+    sendUpdateStatus({
+      status: "error",
+      message: error instanceof Error ? error.message : "Não foi possível atualizar."
+    });
+  });
+
+  const checkForUpdates = () => {
+    autoUpdater.checkForUpdates().catch((error) => {
+      console.error("Não foi possível verificar atualizações:", error);
+      sendUpdateStatus({
+        status: "error",
+        message: error instanceof Error ? error.message : "Não foi possível verificar atualizações."
+      });
+    });
+  };
+
+  // Primeira verificação depois que a interface já teve tempo de carregar.
+  setTimeout(checkForUpdates, 12000);
+  // Verifica novamente enquanto o aplicativo permanecer aberto.
+  setInterval(checkForUpdates, 6 * 60 * 60 * 1000);
+}
 const pendingDeepLinks = [];
 
 function queueDeepLink(rawUrl) {
@@ -83,6 +165,31 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
   }
 }
+
+ipcMain.on("desktop:get-app-version", (event) => {
+  event.returnValue = app.getVersion();
+});
+
+ipcMain.handle("desktop:get-update-status", async () => currentUpdateStatus);
+
+ipcMain.handle("desktop:check-for-updates", async () => {
+  if (!app.isPackaged || process.platform !== "win32") return currentUpdateStatus;
+  try {
+    await autoUpdater.checkForUpdates();
+  } catch (error) {
+    sendUpdateStatus({
+      status: "error",
+      message: error instanceof Error ? error.message : "Não foi possível verificar atualizações."
+    });
+  }
+  return currentUpdateStatus;
+});
+
+ipcMain.handle("desktop:install-update", async () => {
+  if (currentUpdateStatus.status !== "downloaded") return false;
+  autoUpdater.quitAndInstall(false, true);
+  return true;
+});
 
 ipcMain.handle("desktop:write-clipboard", async (_event, value) => {
   if (typeof value !== "string" || value.length > 10000) return false;
@@ -175,6 +282,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
 
   createWindow();
   flushDeepLinks();
+  configureAutoUpdates();
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

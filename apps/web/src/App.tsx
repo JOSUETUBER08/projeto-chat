@@ -30,9 +30,11 @@ function getInviteCode() {
 
 function getAccountAction() {
   const pathname = window.location.pathname.replace(/\/+$/, "");
-  const token = new URLSearchParams(window.location.search).get("token") || "";
-  if (pathname === "/verify-email") return { view: "verify" as const, token };
-  if (pathname === "/reset-password") return { view: "reset" as const, token };
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get("token") || "";
+  const action = params.get("action") || "";
+  if (pathname === "/verify-email" || action === "verify-email") return { view: "verify" as const, token };
+  if (pathname === "/reset-password" || action === "reset-password") return { view: "reset" as const, token };
   return { view: null, token: "" };
 }
 
@@ -539,11 +541,11 @@ function DownloadPage({ onBack }: { onBack: () => void }) {
       </div>
       <a
         className="button button-primary button-large download-cta"
-        href="https://github.com/JOSUETUBER08/projeto-chat/releases/latest/download/Projeto.Chat.Setup.0.27.0.exe"
+        href="https://github.com/JOSUETUBER08/projeto-chat/releases/download/0.27.0/Projeto.Chat.Setup.0.27.0.exe"
       >
         Baixar para Windows <span aria-hidden="true">↓</span>
       </a>
-      <p className="download-version">Versão 0.27.0 · Windows 10/11 · 64 bits</p>
+      <p className="download-version">Versão 0.27.0 disponível · Windows 10/11 · 64 bits</p>
       <div className="download-note">
         <b>Antes de instalar</b>
         <span>Feche o Projeto Chat antes de executar o instalador. O Windows pode exibir um aviso de editor desconhecido porque o aplicativo ainda não possui assinatura digital.</span>

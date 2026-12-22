@@ -877,6 +877,8 @@ function accountEmailConfiguration() {
   const apiKey = process.env.RESEND_API_KEY?.trim() ?? "";
   const gmailUser = process.env.GMAIL_SMTP_USER?.trim() ?? "";
   const gmailAppPassword = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "") ?? "";
+  const googleAppsScriptUrl = process.env.GOOGLE_APPS_SCRIPT_URL?.trim() ?? "";
+  const googleAppsScriptKey = process.env.GOOGLE_APPS_SCRIPT_KEY?.trim() ?? "";
   const from = process.env.EMAIL_FROM?.trim() ?? "";
   const fromAddress = from.match(/<([^<>]+)>/)?.[1]?.trim() ?? from;
   const webAppUrl = process.env.WEB_APP_URL?.trim().replace(/\/+$/, "") ?? "";
@@ -887,19 +889,44 @@ function accountEmailConfiguration() {
   } catch {
     secureWebAppUrl = false;
   }
+  let validGoogleAppsScriptUrl = false;
+  try {
+    const parsed = new URL(googleAppsScriptUrl);
+    validGoogleAppsScriptUrl =
+      parsed.protocol === "https:" &&
+      parsed.hostname === "script.google.com" &&
+      /^\/macros\/s\/[^/]+\/exec\/?$/.test(parsed.pathname);
+  } catch {
+    validGoogleAppsScriptUrl = false;
+  }
   const providerReady = provider === "resend"
     ? Boolean(apiKey)
     : provider === "gmail"
       ? Boolean(gmailUser && gmailAppPassword && fromAddress.toLowerCase() === gmailUser.toLowerCase())
-      : false;
-  return { provider, apiKey, gmailUser, gmailAppPassword, from, webAppUrl, ready: Boolean(providerReady && from && webAppUrl && secureWebAppUrl) };
+      : provider === "apps_script"
+        ? Boolean(validGoogleAppsScriptUrl && googleAppsScriptKey)
+        : false;
+  return {
+    provider,
+    apiKey,
+    gmailUser,
+    gmailAppPassword,
+    googleAppsScriptUrl,
+    googleAppsScriptKey,
+    from,
+    webAppUrl,
+    ready: Boolean(providerReady && (provider === "apps_script" || from) && webAppUrl && secureWebAppUrl)
+  };
 }
 
 function accountActionUrl(pathname: string, token: string) {
   const config = accountEmailConfiguration();
   const baseUrl = config.webAppUrl || (process.env.NODE_ENV === "production" ? "" : "http://localhost:5180");
   if (!baseUrl) throw new Error("Configure WEB_APP_URL para gerar links de conta.");
-  const url = new URL(pathname, `${baseUrl}/`);
+  // Use a raiz do site e query params para funcionar em hospedagens estáticas
+  // que não fazem fallback automático de /verify-email e /reset-password.
+  const url = new URL("/", `${baseUrl}/`);
+  url.searchParams.set("action", pathname.includes("reset-password") ? "reset-password" : "verify-email");
   url.searchParams.set("token", token);
   return url.toString();
 }
@@ -921,23 +948,75 @@ async function sendAccountEmail(to: string, subject: string, text: string, html:
     });
     try {
       await transporter.sendMail({ from: config.from, to, subject, text, html });
-    } catch (error) {
-  const smtpError = error as {
-    code?: string;
-    command?: string;
-    responseCode?: number;
-  };
-
-  console.error("[email] Gmail SMTP recusou o envio:", {
-    code: smtpError.code ?? "UNKNOWN",
-    command: smtpError.command ?? "UNKNOWN",
-    responseCode: smtpError.responseCode ?? null
-  });
-
-  throw new Error("Não foi possível enviar o e-mail agora.");
+    } catch (error: unknown) {
+      const smtpError = error as {
+        code?: unknown;
+        command?: unknown;
+        responseCode?: unknown;
+      };
+      console.error("[email] Gmail SMTP recusou o envio:", {
+        code: typeof smtpError.code === "string" ? smtpError.code : "UNKNOWN",
+        command: typeof smtpError.command === "string" ? smtpError.command : "UNKNOWN",
+        responseCode: typeof smtpError.responseCode === "number" ? smtpError.responseCode : null
+      });
+      throw new Error("Não foi possível enviar o e-mail agora.");
     } finally {
       transporter.close();
     }
+    return;
+  }
+
+  if (config.provider === "apps_script") {
+    let responseStatus = 0;
+    let responseContentType = "";
+    let responseText = "";
+
+    try {
+      const appsScriptResponse = await fetch(config.googleAppsScriptUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        redirect: "follow",
+        body: JSON.stringify({
+          key: config.googleAppsScriptKey,
+          to,
+          subject,
+          text,
+          html
+        }),
+        signal: AbortSignal.timeout(30_000)
+      });
+
+      responseStatus = appsScriptResponse.status;
+      responseContentType = appsScriptResponse.headers.get("content-type") ?? "";
+      responseText = await appsScriptResponse.text();
+    } catch (error: unknown) {
+      const errorName = error instanceof Error ? error.name : "Unknown";
+      console.error("[email] Falha de conexão com o Google Apps Script:", { error: errorName });
+      throw new Error("Não foi possível enviar o e-mail agora.");
+    }
+
+    let result: { ok?: boolean; error?: string };
+    try {
+      result = JSON.parse(responseText) as { ok?: boolean; error?: string };
+    } catch {
+      console.error("[email] Resposta inválida do Google Apps Script:", {
+        httpStatus: responseStatus,
+        contentType: responseContentType
+      });
+      throw new Error("Não foi possível enviar o e-mail agora.");
+    }
+
+    if (responseStatus < 200 || responseStatus >= 300 || result.ok !== true) {
+      console.error("[email] Google Apps Script recusou o envio:", {
+        httpStatus: responseStatus,
+        error: typeof result.error === "string" ? result.error.slice(0, 200) : "Unknown"
+      });
+      throw new Error("Não foi possível enviar o e-mail agora.");
+    }
+
+    console.info("[email] Google Apps Script confirmou o envio.", {
+      recipientDomain: to.split("@")[1]?.toLowerCase() ?? "unknown"
+    });
     return;
   }
 
@@ -1220,6 +1299,10 @@ app.post("/api/auth/resend-verification", async (request, response) => {
   if (!emailConfig.ready && !developmentMode) return response.status(503).json({ error: "O serviço de e-mail ainda não está configurado." });
   const genericMessage = "Se existir uma conta pendente para esse endereço, enviaremos um novo link de confirmação.";
   const user = database.users.find((item) => item.email === email && !item.emailVerifiedAt);
+  console.info("[email] Reenvio de confirmação solicitado.", {
+    recipientDomain: email.split("@")[1]?.toLowerCase() ?? "unknown",
+    pendingAccountFound: Boolean(user)
+  });
   if (!user) return response.json({ ok: true, message: genericMessage });
 
   const verificationToken = randomBytes(32).toString("hex");

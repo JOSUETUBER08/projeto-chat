@@ -16,11 +16,19 @@ type ApiError = { error?: string; code?: string };
 
 const SESSION_KEY = "projeto-chat-session";
 const SERVER_KEY = "projeto-chat-server-url";
-const DEFAULT_API_URL = (import.meta.env.VITE_SERVER_URL || "https://projeto-chat-api.onrender.com").trim().replace(/\/+$/, "");
+const DEFAULT_API_URL = "https://projeto-chat-api.onrender.com";
+const LEGACY_API_URLS = new Set([
+  "http://localhost:3001",
+  "https://projeto-chat-2-8d63.onrender.com"
+]);
 
 function currentApiUrl() {
-  const saved = window.localStorage.getItem(SERVER_KEY);
-  return (saved || DEFAULT_API_URL).trim().replace(/\/+$/, "");
+  const saved = (window.localStorage.getItem(SERVER_KEY) || "").trim().replace(/\/+$/, "");
+  if (saved && LEGACY_API_URLS.has(saved.toLowerCase())) {
+    window.localStorage.setItem(SERVER_KEY, DEFAULT_API_URL);
+    return DEFAULT_API_URL;
+  }
+  return saved || DEFAULT_API_URL;
 }
 
 function getInviteCode() {
@@ -508,7 +516,7 @@ function AuthPage({ mode, username, email, displayName, password, busy, error, n
       <p>Caso tenha dado algum problema na verificação do e-mail, use esta opção:</p>
       <a className="button button-outline full-width" href="/?action=verify-email">Reenviar confirmação</a>
     </div>
-    <div className="server-config"><button type="button" onClick={onServerSettings}>Configuração do servidor central <span>{showServerSettings ? "−" : "+"}</span></button>{showServerSettings && <div className="server-config-content"><label>Endereço da API<input value={serverUrlDraft} onChange={(event) => onServerUrl(event.currentTarget.value)} placeholder="https://api.seudominio.com" spellCheck={false}/></label><button className="button button-outline" type="button" onClick={onTestServer} disabled={busy}>Testar e salvar endereço</button><small>Use o mesmo servidor central configurado no aplicativo para compartilhar contas e comunidades.</small></div>}</div>
+    <div className="server-config"><button type="button" onClick={onServerSettings}>Configuração do servidor central <span>{showServerSettings ? "−" : "+"}</span></button>{showServerSettings && <div className="server-config-content"><label>Endereço da API<input value={serverUrlDraft} onChange={(event) => onServerUrl(event.currentTarget.value)} placeholder="https://projeto-chat-api.onrender.com" spellCheck={false}/></label><button className="button button-outline" type="button" onClick={onTestServer} disabled={busy}>Testar e salvar endereço</button><small>Use o mesmo servidor central configurado no aplicativo para compartilhar contas e comunidades.</small></div>}</div>
   </div></section>;
 }
 

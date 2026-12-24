@@ -1242,7 +1242,7 @@ app.post("/api/auth/register", async (request, response) => {
         await sendAccountEmail(
           email,
           "Novo link de confirmação — Projeto Chat",
-          `Confirme seu e-mail acessando: ${verificationUrl}\\n\\nO link expira em 24 horas.`,
+          `Confirme seu e-mail acessando: ${verificationUrl}\n\nO link expira em 24 horas.`,
           createAccountEmailHtml("Confirme seu e-mail", "Solicitaram um novo link para confirmar seu endereço.", "Confirmar e-mail", verificationUrl)
         );
       } catch {

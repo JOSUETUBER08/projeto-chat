@@ -1213,11 +1213,61 @@ app.post("/api/auth/register", async (request, response) => {
   if (username.length < 3 || username.length > 20) return response.status(400).json({ error: "O usuário precisa ter de 3 a 20 caracteres (letras, números ou _)." });
   if (!isValidEmail(email)) return response.status(400).json({ error: "Informe um endereço de e-mail válido." });
   if (password.length < 8 || password.length > 128) return response.status(400).json({ error: "A senha precisa ter entre 8 e 128 caracteres." });
-  if (database.users.some((user) => user.username === username)) return response.status(409).json({ error: "Esse nome de usuário já está em uso." });
-  if (database.users.some((user) => user.email === email)) return response.status(409).json({ error: "Esse endereço de e-mail já está cadastrado." });
-
   const emailConfig = accountEmailConfiguration();
   const developmentMode = process.env.NODE_ENV !== "production";
+
+  // If a previous registration created this account but its email was never
+  // confirmed, let the owner request a fresh verification link by retrying
+  // registration instead of getting stuck on the duplicate-email error.
+  const existingEmailUser = database.users.find((user) => user.email === email);
+  if (existingEmailUser) {
+    if (existingEmailUser.emailVerifiedAt) {
+      return response.status(409).json({ error: "Esse endereço de e-mail já está cadastrado." });
+    }
+    if (!checkPassword(existingEmailUser, password)) {
+      return response.status(401).json({ error: "Já existe uma conta aguardando confirmação para este e-mail. Use a senha original do cadastro para reenviar o link." });
+    }
+    if (!emailConfig.ready && !developmentMode) {
+      return response.status(503).json({ error: "O serviço de confirmação de e-mail ainda não está configurado. Tente novamente mais tarde." });
+    }
+
+    const previousTokenHash = existingEmailUser.emailVerificationTokenHash;
+    const previousTokenExpiry = existingEmailUser.emailVerificationExpiresAt;
+    const verificationToken = randomBytes(32).toString("hex");
+    const verificationTokenHash = hashSessionToken(verificationToken);
+    const verificationUrl = accountActionUrl("/verify-email", verificationToken);
+    existingEmailUser.emailVerificationTokenHash = verificationTokenHash;
+    existingEmailUser.emailVerificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    await persistDatabase();
+
+    if (emailConfig.ready) {
+      try {
+        await sendAccountEmail(
+          email,
+          "Novo link de confirmação — Projeto Chat",
+          `Confirme seu e-mail acessando: ${verificationUrl}\n\nO link expira em 24 horas.`,
+          createAccountEmailHtml("Confirme seu e-mail", "Solicitaram um novo link para confirmar seu endereço.", "Confirmar e-mail", verificationUrl)
+        );
+      } catch {
+        if (existingEmailUser.emailVerificationTokenHash === verificationTokenHash) {
+          if (previousTokenHash) existingEmailUser.emailVerificationTokenHash = previousTokenHash;
+          else delete existingEmailUser.emailVerificationTokenHash;
+          if (previousTokenExpiry) existingEmailUser.emailVerificationExpiresAt = previousTokenExpiry;
+          else delete existingEmailUser.emailVerificationExpiresAt;
+          await persistDatabase();
+        }
+        return response.status(502).json({ error: "Não foi possível enviar o e-mail de confirmação. Tente novamente em alguns minutos." });
+      }
+    }
+
+    return response.status(200).json({
+      requiresEmailVerification: true,
+      message: "Já existe uma conta aguardando confirmação para este e-mail. Enviamos um novo link de confirmação.",
+      ...(developmentMode && !emailConfig.ready ? { developmentVerificationUrl: verificationUrl } : {})
+    });
+  }
+
+  if (database.users.some((user) => user.username === username)) return response.status(409).json({ error: "Esse nome de usuário já está em uso." });
   if (!emailConfig.ready && !developmentMode) {
     return response.status(503).json({ error: "O serviço de confirmação de e-mail ainda não está configurado. Tente novamente mais tarde." });
   }

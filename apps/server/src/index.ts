@@ -1224,6 +1224,9 @@ app.post("/api/auth/register", async (request, response) => {
     if (existingEmailUser.emailVerifiedAt) {
       return response.status(409).json({ error: "Esse endereço de e-mail já está cadastrado." });
     }
+    if (!checkPassword(existingEmailUser, password)) {
+      return response.status(401).json({ error: "Já existe uma conta aguardando confirmação para este e-mail. Use a senha original do cadastro para reenviar o link." });
+    }
     if (!emailConfig.ready && !developmentMode) {
       return response.status(503).json({ error: "O serviço de confirmação de e-mail ainda não está configurado. Tente novamente mais tarde." });
     }

@@ -117,6 +117,7 @@ function readSettings(): AppSettings {
 }
 
 type CallMode = "audio" | "video";
+type CallQuality = { level: "checking" | "excellent" | "good" | "poor"; label: string; detail: string };
 type AppTheme = "light" | "dark" | "darker";
 type Page = "chat" | "screen" | "settings" | "hub" | "studio" | "director" | "instantReplay" | "replay" | "coach" | "bridge";
 type SoundKey = "messageReceived" | "downloadComplete" | "incomingCall" | "joinedCall" | "endedCall" | "microphoneOn" | "microphoneOff" | "headphoneToggle" | "screenShareStarted" | "screenShareEnded";
@@ -1517,6 +1518,7 @@ function App() {
   const [callConnecting, setCallConnecting] = useState(false);
   const [callMode, setCallMode] = useState<CallMode>("audio");
   const [callStatus, setCallStatus] = useState("");
+  const [callQuality, setCallQuality] = useState<CallQuality>({ level: "checking", label: "Preparando áudio", detail: "Aguardando conexão" });
   const [callConnectionError, setCallConnectionError] = useState("");
   const [callPersonalStatus, setCallPersonalStatus] = useState("");
   const [voiceStatusEditor, setVoiceStatusEditor] = useState<{ serverId: string; channel: ServerChannel; value: string } | null>(null);
@@ -1627,6 +1629,92 @@ function App() {
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+
+  // Mede a qualidade do caminho de áudio recebido, sem depender apenas do
+  // estado "connected" do WebRTC. As métricas são cumulativas por participante.
+  useEffect(() => {
+    if (!callActive && !callConnecting) {
+      setCallQuality({ level: "checking", label: "Desconectado", detail: "Sem chamada ativa" });
+      return;
+    }
+
+    let active = true;
+    let measuring = false;
+
+    const measureCallQuality = async () => {
+      if (measuring) return;
+      measuring = true;
+
+      try {
+        const peers = Array.from(peerConnectionsRef.current.values());
+        if (peers.length === 0) {
+          if (active) setCallQuality({ level: "checking", label: "Aguardando áudio", detail: "Aguardando participantes" });
+          return;
+        }
+
+        let packetsReceived = 0;
+        let packetsLost = 0;
+        let maxJitterSeconds = 0;
+        const roundTripTimes: number[] = [];
+
+        await Promise.all(peers.map(async (peerConnection) => {
+          const report = await peerConnection.getStats();
+          report.forEach((stat) => {
+            if (stat.type === "inbound-rtp") {
+              const inbound = stat as RTCInboundRtpStreamStats & { mediaType?: string; isRemote?: boolean };
+              if (inbound.kind !== "audio" && inbound.mediaType !== "audio") return;
+              if (inbound.isRemote) return;
+              packetsReceived += Number(inbound.packetsReceived ?? 0);
+              packetsLost += Math.max(0, Number(inbound.packetsLost ?? 0));
+              maxJitterSeconds = Math.max(maxJitterSeconds, Number(inbound.jitter ?? 0));
+            }
+
+            if (stat.type === "candidate-pair") {
+              const pair = stat as RTCIceCandidatePairStats & { selected?: boolean };
+              if (pair.state === "succeeded" && (pair.nominated || pair.selected) && typeof pair.currentRoundTripTime === "number") {
+                roundTripTimes.push(pair.currentRoundTripTime);
+              }
+            }
+          });
+        }));
+
+        if (!active) return;
+        if (packetsReceived === 0 && roundTripTimes.length === 0) {
+          setCallQuality({ level: "checking", label: "Conectando áudio", detail: "Negociando o caminho de mídia" });
+          return;
+        }
+
+        const packetLoss = packetsLost / Math.max(1, packetsReceived + packetsLost);
+        const jitterMs = maxJitterSeconds * 1000;
+        const rttMs = roundTripTimes.length ? Math.max(...roundTripTimes) * 1000 : 0;
+        const details = [
+          roundTripTimes.length ? `Latência ${Math.round(rttMs)} ms` : null,
+          packetsReceived > 0 ? `Perda ${(packetLoss * 100).toFixed(1)}%` : null,
+          maxJitterSeconds > 0 ? `Variação ${Math.round(jitterMs)} ms` : null
+        ].filter(Boolean).join(" · ") || "Áudio conectado";
+
+        const unstable = packetLoss > 0.07 || jitterMs > 45 || rttMs > 400;
+        const excellent = packetLoss <= 0.025 && jitterMs <= 25 && (!roundTripTimes.length || rttMs <= 220);
+        setCallQuality({
+          level: unstable ? "poor" : excellent ? "excellent" : "good",
+          label: unstable ? "Instável" : excellent ? "Excelente" : "Boa",
+          detail: details
+        });
+      } catch (error) {
+        console.debug("[rtc:quality] Não foi possível medir a qualidade da chamada:", error);
+        if (active) setCallQuality({ level: "checking", label: "Áudio conectado", detail: "Métricas indisponíveis neste dispositivo" });
+      } finally {
+        measuring = false;
+      }
+    };
+
+    void measureCallQuality();
+    const interval = window.setInterval(() => { void measureCallQuality(); }, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [callActive, callConnecting, Object.keys(remotePeers).length]);
 
   useEffect(() => {
     const desktop = window.desktop;
@@ -2760,6 +2848,16 @@ function App() {
     });
 
     const audioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
+    try {
+      const audioCodecs = RTCRtpSender.getCapabilities?.("audio")?.codecs ?? [];
+      const opusCodecs = audioCodecs.filter((codec) => codec.mimeType.toLowerCase() === "audio/opus");
+      const otherCodecs = audioCodecs.filter((codec) => codec.mimeType.toLowerCase() !== "audio/opus");
+      if (opusCodecs.length && typeof audioTransceiver.setCodecPreferences === "function") {
+        audioTransceiver.setCodecPreferences([...opusCodecs, ...otherCodecs]);
+      }
+    } catch (error) {
+      console.debug("[rtc:audio] Preferência de codec indisponível; usando a negociação padrão:", error);
+    }
     // Reserva a segunda faixa de áudio usada pelo cliente 0.28.0, mantendo
     // os mesmos índices de mídia ao conversar com alguém que ainda não atualizou.
     peerConnection.addTransceiver("audio", { direction: "inactive" });
@@ -2767,11 +2865,23 @@ function App() {
     const screenVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
 
     const localStream = localStreamRef.current;
+    const outgoingAudioTrack = localStream?.getAudioTracks()[0] ?? null;
+    if (outgoingAudioTrack) outgoingAudioTrack.contentHint = "speech";
+
     const mediaSetup = Promise.all([
-      audioTransceiver.sender.replaceTrack(localStream?.getAudioTracks()[0] ?? null),
+      audioTransceiver.sender.replaceTrack(outgoingAudioTrack),
       cameraVideoTransceiver.sender.replaceTrack(localStream?.getVideoTracks()[0] ?? null),
       screenVideoTransceiver.sender.replaceTrack(screenStreamRef.current?.getVideoTracks()[0] ?? null)
     ]).then(async () => {
+      try {
+        const audioParameters = audioTransceiver.sender.getParameters();
+        if (audioParameters.encodings?.length) {
+          audioParameters.encodings[0].maxBitrate = 96_000;
+          await audioTransceiver.sender.setParameters(audioParameters);
+        }
+      } catch (error) {
+        console.debug("[rtc:audio] Não foi possível definir o bitrate de voz; usando o padrão:", error);
+      }
       if (screenStreamRef.current) await configureScreenVideoSender(screenVideoTransceiver.sender);
     });
     peerMediaSetupRef.current.set(peerId, mediaSetup);
@@ -5021,7 +5131,9 @@ function App() {
           echoCancellation: settings.echoCancellation,
           noiseSuppression: false,
           autoGainControl: settings.autoGainControl,
-          channelCount: 1,
+          channelCount: { ideal: 1 },
+          sampleRate: { ideal: 48000 },
+          sampleSize: { ideal: 16 },
           ...(settings.microphoneDeviceId ? { deviceId: { exact: settings.microphoneDeviceId } } : {})
         },
         video: mode === "video" ? {
@@ -5060,6 +5172,7 @@ function App() {
           setDeviceStatus("O ganho de software não pôde ser iniciado neste dispositivo; usando o microfone sem amplificação.");
         }
       }
+      outgoingAudioTrack.contentHint = "speech";
       const stream = new MediaStream([...rawStream.getVideoTracks(), outgoingAudioTrack]);
       const micStartsEnabled = settings.pushToTalkEnabled ? false : settings.microphoneOnEntry;
       stream.getAudioTracks().forEach((track) => { track.enabled = micStartsEnabled; });
@@ -5813,7 +5926,14 @@ function App() {
                   )}
                 </div>
               </div>
-              <span className="call-participant-total">{Object.keys(remotePeers).length + 1} conectado(s)</span>
+              <div className="call-header-meta">
+                <span className={`call-quality-pill call-quality-${callQuality.level}`} title={callQuality.detail}>
+                  <i aria-hidden="true" />
+                  <strong>{callQuality.label}</strong>
+                  {callQuality.detail && <small>{callQuality.detail}</small>}
+                </span>
+                <span className="call-participant-total">{Object.keys(remotePeers).length + 1} conectado(s)</span>
+              </div>
             </div>
 
             {Object.entries(remotePeers).map(([peerId, peer]) => (
@@ -5868,6 +5988,28 @@ function App() {
             <div className="call-control-dock" aria-label="Controles da chamada">
               {stageCallState.active && <button type="button" className={`call-dock-button ${stageCallState.handRaised ? "sharing-active" : ""}`} onClick={toggleStageHand} title={stageCallState.handRaised ? "Abaixar a mão" : "Pedir para falar no palco"}><span>{stageCallState.handRaised ? "✋" : "✋"}</span><small>{stageCallState.handRaised ? "Mão levantada" : "Levantar mão"}</small></button>}
               <div className="call-dock-tools">
+                <button
+                  type="button"
+                  className={`call-dock-button ${muted ? "control-off" : ""}`}
+                  onClick={toggleMicrophone}
+                  disabled={serverMutedSelf || serverDeafenedSelf || settings.pushToTalkEnabled || microphoneTestActive}
+                  aria-pressed={muted}
+                  title={settings.pushToTalkEnabled ? `Push-to-Talk ativo: segure ${settings.pushToTalkKey === "Space" ? "Espaço" : settings.pushToTalkKey} para falar` : muted ? "Ativar microfone" : "Mutar microfone"}
+                >
+                  <span>{muted ? "🎙̸" : "🎙"}</span>
+                  <small>{settings.pushToTalkEnabled ? "Push-to-Talk" : muted ? "Ativar mic" : "Mutar mic"}</small>
+                </button>
+                <button
+                  type="button"
+                  className={`call-dock-button ${deafened ? "deafen-active" : ""}`}
+                  onClick={toggleDeafen}
+                  disabled={!callActive || serverDeafenedSelf}
+                  aria-pressed={deafened}
+                  title={deafened ? "Reativar áudio dos participantes" : "Ensurdecer: mutar saída e microfone"}
+                >
+                  <span>{deafened ? "🔇" : "🎧"}</span>
+                  <small>{deafened ? "Ativar áudio" : "Ensurdecer"}</small>
+                </button>
                 <button className={`call-dock-button ${cameraOff ? "control-off" : ""}`} onClick={() => void toggleCamera()} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}><span>▣</span><small>{cameraOff ? "Ativar câmera" : "Desativar câmera"}</small></button>
                 <button className={`call-dock-button ${screenSharing ? "sharing-active" : ""}`} onClick={() => void handleScreenShareAction()} title={screenSharing ? "Parar compartilhamento" : "Compartilhar tela"}><span>▤</span><small>{screenSharing ? "Parar tela" : "Mostrar tela"}</small></button>
                 <button className={`call-dock-button ${settings.transmissionMuted ? "control-off" : ""}`} onClick={() => updateSettings({ transmissionMuted: !settings.transmissionMuted })} title={settings.transmissionMuted ? "Ativar áudio das transmissões recebidas" : "Silenciar áudio das transmissões recebidas"}><span>{settings.transmissionMuted ? "🔇" : "🔊"}</span><small>{settings.transmissionMuted ? "Ativar tela" : "Mutar tela"}</small></button>

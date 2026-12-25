@@ -539,6 +539,52 @@ function DashboardPage({ user, servers, notice, error, onSignOut, onDownload, on
 }
 
 function DownloadPage({ onBack }: { onBack: () => void }) {
+  const [download, setDownload] = useState({
+    url: "https://github.com/JOSUETUBER08/projeto-chat/releases/download/0.30.0/Projeto.Chat.Setup.0.30.0.exe",
+    version: "0.30.0"
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    async function loadLatestRelease() {
+      try {
+        const response = await fetch("https://api.github.com/repos/JOSUETUBER08/projeto-chat/releases/latest", {
+          headers: { Accept: "application/vnd.github+json" },
+          cache: "no-store",
+          signal: controller.signal
+        });
+        if (!response.ok) throw new Error(`GitHub Releases respondeu com HTTP ${response.status}`);
+
+        const release = await response.json() as {
+          tag_name?: string;
+          assets?: Array<{ name?: string; browser_download_url?: string }>;
+        };
+        const installer = release.assets?.find((asset) =>
+          /^Projeto\.Chat\.Setup\.\d+\.\d+\.\d+\.exe$/i.test(asset.name ?? "")
+        );
+        const version = release.tag_name?.replace(/^v/i, "") ?? "";
+
+        if (!version || !installer?.browser_download_url) {
+          throw new Error("O último release ainda não possui um instalador do Windows.");
+        }
+
+        if (active) {
+          setDownload({ url: installer.browser_download_url, version });
+        }
+      } catch {
+        // Mantém o último instalador conhecido caso a API do GitHub esteja indisponível.
+      }
+    }
+
+    void loadLatestRelease();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, []);
+
   return (
     <section className="download-page container">
       <button className="back-link" onClick={onBack} type="button">← Voltar</button>
@@ -553,19 +599,18 @@ function DownloadPage({ onBack }: { onBack: () => void }) {
       </div>
       <a
         className="button button-primary button-large download-cta"
-        href="https://github.com/JOSUETUBER08/projeto-chat/releases/download/0.30.0/Projeto.Chat.Setup.0.30.0.exe"
+        href={download.url}
       >
         Baixar para Windows <span aria-hidden="true">↓</span>
       </a>
-      <p className="download-version">Versão 0.30.0 disponível · Windows 10/11 · 64 bits</p>
+      <p className="download-version">Versão {download.version} disponível · Windows 10/11 · 64 bits</p>
       <div className="download-note">
         <b>Antes de instalar</b>
         <span>Feche o Projeto Chat antes de executar o instalador. O Windows pode exibir um aviso de editor desconhecido porque o aplicativo ainda não possui assinatura digital.</span>
       </div>
     </section>
   );
-}
-function InvitePage({ code, user, busy, error, notice, onJoin, onLogin, onRegister, onHome }: { code: string; user: PublicUser | null; busy: boolean; error: string; notice: string; onJoin: () => void; onLogin: () => void; onRegister: () => void; onHome: () => void }) {
+}function InvitePage({ code, user, busy, error, notice, onJoin, onLogin, onRegister, onHome }: { code: string; user: PublicUser | null; busy: boolean; error: string; notice: string; onJoin: () => void; onLogin: () => void; onRegister: () => void; onHome: () => void }) {
   return <section className="invite-page container"><div className="invite-card"><button className="back-link" onClick={onHome} type="button">← Voltar</button><div className="invite-emblem">◈</div><span className="section-kicker">CONVITE DE SERVIDOR</span><h1>Você foi convidado<br />para uma <span className="gradient-text">comunidade.</span></h1><p>Entre com sua conta do Projeto Chat para aceitar o convite e fazer parte do servidor.</p><div className="invite-code"><small>CÓDIGO DO CONVITE</small><strong>{code || "NÃO INFORMADO"}</strong></div>{error && <div className="form-alert error">{error}</div>}{notice && <div className="form-alert success">{notice}</div>}{user ? <button className="button button-primary button-large full-width" onClick={onJoin} disabled={busy || !code} type="button">{busy ? "Entrando..." : "Entrar no servidor"} <span>↗</span></button> : <div className="invite-actions"><button className="button button-primary full-width" onClick={onLogin} type="button">Entrar na conta</button><button className="button button-outline full-width" onClick={onRegister} type="button">Criar uma conta</button></div>}<small className="invite-footnote">Nunca compartilhe sua senha. O convite não solicita dados além do login normal do Projeto Chat.</small></div></section>;
 }
 

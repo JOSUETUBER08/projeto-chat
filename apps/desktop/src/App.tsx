@@ -117,6 +117,7 @@ function readSettings(): AppSettings {
 }
 
 type CallMode = "audio" | "video";
+type CallQuality = { level: "checking" | "excellent" | "good" | "poor"; label: string; detail: string };
 type AppTheme = "light" | "dark" | "darker";
 type Page = "chat" | "screen" | "settings" | "hub" | "studio" | "director" | "instantReplay" | "replay" | "coach" | "bridge";
 type SoundKey = "messageReceived" | "downloadComplete" | "incomingCall" | "joinedCall" | "endedCall" | "microphoneOn" | "microphoneOff" | "headphoneToggle" | "screenShareStarted" | "screenShareEnded";
@@ -1187,21 +1188,47 @@ function RemoteAudioPlayer({ stream, muted, volume = 100 }: { stream: MediaStrea
       gainRef.current = null;
     };
 
+    const activateFallbackAudio = () => {
+      const fallback = fallbackAudioRef.current;
+      if (!fallback || disposed) return;
+      if (fallback.srcObject !== stream) fallback.srcObject = stream;
+      fallback.muted = mutedRef.current;
+      fallback.volume = Math.min(1, clampMixerVolume(volumeRef.current) / 100);
+      if (fallback.paused) {
+        void fallback.play().catch((error) => {
+          console.warn("A saída de áudio nativa ainda aguarda uma interação do usuário:", error);
+        });
+      }
+    };
+
+    const deactivateFallbackAudio = () => {
+      const fallback = fallbackAudioRef.current;
+      if (!fallback || fallback.srcObject !== stream) return;
+      fallback.pause();
+      fallback.srcObject = null;
+    };
+
     const resumeContext = () => {
-      if (!context || disposed || context.state === "running") return;
-      void context.resume().catch((error) => {
-        console.warn("O áudio remoto aguarda a liberação do dispositivo de saída:", error);
+      if (!context || disposed) return;
+      if (context.state === "running") {
+        deactivateFallbackAudio();
+        return;
+      }
+
+      // O <audio> nativo fica como caminho de segurança enquanto Chromium/Electron
+      // aguarda uma interação válida para liberar o AudioContext.
+      activateFallbackAudio();
+      void context.resume().then(() => {
+        if (context?.state === "running") deactivateFallbackAudio();
+      }).catch((error) => {
+        console.warn("O áudio remoto continua no caminho nativo de segurança:", error);
+        activateFallbackAudio();
       });
     };
 
     const unlockAudioOutput = () => {
       resumeContext();
-      const fallback = fallbackAudioRef.current;
-      if (fallback?.srcObject && fallback.paused) {
-        void fallback.play().catch((error) => {
-          console.warn("O áudio remoto ainda aguarda a interação do usuário:", error);
-        });
-      }
+      activateFallbackAudio();
     };
     window.addEventListener("pointerdown", unlockAudioOutput);
     window.addEventListener("keydown", unlockAudioOutput);
@@ -1517,6 +1544,7 @@ function App() {
   const [callConnecting, setCallConnecting] = useState(false);
   const [callMode, setCallMode] = useState<CallMode>("audio");
   const [callStatus, setCallStatus] = useState("");
+  const [callQuality, setCallQuality] = useState<CallQuality>({ level: "checking", label: "Preparando áudio", detail: "Aguardando conexão" });
   const [callConnectionError, setCallConnectionError] = useState("");
   const [callPersonalStatus, setCallPersonalStatus] = useState("");
   const [voiceStatusEditor, setVoiceStatusEditor] = useState<{ serverId: string; channel: ServerChannel; value: string } | null>(null);
@@ -1625,8 +1653,112 @@ function App() {
   const screenVideoSendersRef = useRef<Map<RTCPeerConnection, RTCRtpSender>>(new Map());
   const peerMediaSetupRef = useRef<Map<string, Promise<void>>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const makingOfferPeersRef = useRef<Set<string>>(new Set());
+  const settingRemoteAnswerPeersRef = useRef<Set<string>>(new Set());
+  const ignoredOfferPeersRef = useRef<Set<string>>(new Set());
+  const pendingRenegotiationPeersRef = useRef<Set<string>>(new Set());
+  const negotiationQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+
+  // Mede a qualidade do caminho de áudio recebido, sem depender apenas do
+  // estado "connected" do WebRTC. As métricas são cumulativas por participante.
+  useEffect(() => {
+    if (!callActive && !callConnecting) {
+      setCallQuality({ level: "checking", label: "Desconectado", detail: "Sem chamada ativa" });
+      return;
+    }
+
+    let active = true;
+    let measuring = false;
+
+    const measureCallQuality = async () => {
+      if (measuring) return;
+      measuring = true;
+
+      try {
+        const peers = Array.from(peerConnectionsRef.current.values());
+        if (peers.length === 0) {
+          if (active) setCallQuality({ level: "checking", label: "Aguardando áudio", detail: "Aguardando participantes" });
+          return;
+        }
+
+        let packetsSent = 0;
+        let packetsReceived = 0;
+        let packetsLost = 0;
+        let maxJitterSeconds = 0;
+        const roundTripTimes: number[] = [];
+
+        await Promise.all(peers.map(async (peerConnection) => {
+          const report = await peerConnection.getStats();
+          report.forEach((stat) => {
+            if (stat.type === "outbound-rtp") {
+              const outbound = stat as RTCOutboundRtpStreamStats & { mediaType?: string; isRemote?: boolean };
+              if (outbound.kind === "audio" || outbound.mediaType === "audio") {
+                if (!outbound.isRemote) packetsSent += Number(outbound.packetsSent ?? 0);
+              }
+            }
+
+            if (stat.type === "inbound-rtp") {
+              const inbound = stat as RTCInboundRtpStreamStats & { mediaType?: string; isRemote?: boolean };
+              if (inbound.kind !== "audio" && inbound.mediaType !== "audio") return;
+              if (inbound.isRemote) return;
+              packetsReceived += Number(inbound.packetsReceived ?? 0);
+              packetsLost += Math.max(0, Number(inbound.packetsLost ?? 0));
+              maxJitterSeconds = Math.max(maxJitterSeconds, Number(inbound.jitter ?? 0));
+            }
+
+            if (stat.type === "candidate-pair") {
+              const pair = stat as RTCIceCandidatePairStats & { selected?: boolean };
+              if (pair.state === "succeeded" && (pair.nominated || pair.selected) && typeof pair.currentRoundTripTime === "number") {
+                roundTripTimes.push(pair.currentRoundTripTime);
+              }
+            }
+          });
+        }));
+
+        if (!active) return;
+        const packetLoss = packetsLost / Math.max(1, packetsReceived + packetsLost);
+        const jitterMs = maxJitterSeconds * 1000;
+        const rttMs = roundTripTimes.length ? Math.max(...roundTripTimes) * 1000 : 0;
+        const details = [
+          packetsSent > 0 ? "Envio de áudio OK" : "Sem envio de áudio",
+          packetsReceived > 0 ? "Recepção de áudio OK" : "Sem áudio recebido",
+          roundTripTimes.length ? `Latência ${Math.round(rttMs)} ms` : null,
+          packetsReceived > 0 ? `Perda ${(packetLoss * 100).toFixed(1)}%` : null,
+          maxJitterSeconds > 0 ? `Variação ${Math.round(jitterMs)} ms` : null
+        ].filter(Boolean).join(" · ");
+
+        if (packetsSent === 0 || packetsReceived === 0) {
+          const label = packetsSent === 0 && packetsReceived === 0
+            ? "Áudio sem tráfego"
+            : packetsSent === 0 ? "Sem envio de áudio" : "Sem áudio recebido";
+          setCallQuality({ level: "checking", label, detail: details });
+          return;
+        }
+
+        const unstable = packetLoss > 0.07 || jitterMs > 45 || rttMs > 400;
+        const excellent = packetLoss <= 0.025 && jitterMs <= 25 && (!roundTripTimes.length || rttMs <= 220);
+        setCallQuality({
+          level: unstable ? "poor" : excellent ? "excellent" : "good",
+          label: unstable ? "Instável" : excellent ? "Excelente" : "Boa",
+          detail: details
+        });
+      } catch (error) {
+        console.debug("[rtc:quality] Não foi possível medir a qualidade da chamada:", error);
+        if (active) setCallQuality({ level: "checking", label: "Áudio conectado", detail: "Métricas indisponíveis neste dispositivo" });
+      } finally {
+        measuring = false;
+      }
+    };
+
+    void measureCallQuality();
+    const interval = window.setInterval(() => { void measureCallQuality(); }, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [callActive, callConnecting, Object.keys(remotePeers).length]);
 
   useEffect(() => {
     const desktop = window.desktop;
@@ -2760,6 +2892,16 @@ function App() {
     });
 
     const audioTransceiver = peerConnection.addTransceiver("audio", { direction: "sendrecv" });
+    try {
+      const audioCodecs = RTCRtpSender.getCapabilities?.("audio")?.codecs ?? [];
+      const opusCodecs = audioCodecs.filter((codec) => codec.mimeType.toLowerCase() === "audio/opus");
+      const otherCodecs = audioCodecs.filter((codec) => codec.mimeType.toLowerCase() !== "audio/opus");
+      if (opusCodecs.length && typeof audioTransceiver.setCodecPreferences === "function") {
+        audioTransceiver.setCodecPreferences([...opusCodecs, ...otherCodecs]);
+      }
+    } catch (error) {
+      console.debug("[rtc:audio] Preferência de codec indisponível; usando a negociação padrão:", error);
+    }
     // Reserva a segunda faixa de áudio usada pelo cliente 0.28.0, mantendo
     // os mesmos índices de mídia ao conversar com alguém que ainda não atualizou.
     peerConnection.addTransceiver("audio", { direction: "inactive" });
@@ -2767,11 +2909,23 @@ function App() {
     const screenVideoTransceiver = peerConnection.addTransceiver("video", { direction: "sendrecv" });
 
     const localStream = localStreamRef.current;
+    const outgoingAudioTrack = localStream?.getAudioTracks()[0] ?? null;
+    if (outgoingAudioTrack) outgoingAudioTrack.contentHint = "speech";
+
     const mediaSetup = Promise.all([
-      audioTransceiver.sender.replaceTrack(localStream?.getAudioTracks()[0] ?? null),
+      audioTransceiver.sender.replaceTrack(outgoingAudioTrack),
       cameraVideoTransceiver.sender.replaceTrack(localStream?.getVideoTracks()[0] ?? null),
       screenVideoTransceiver.sender.replaceTrack(screenStreamRef.current?.getVideoTracks()[0] ?? null)
     ]).then(async () => {
+      try {
+        const audioParameters = audioTransceiver.sender.getParameters();
+        if (audioParameters.encodings?.length) {
+          audioParameters.encodings[0].maxBitrate = 96_000;
+          await audioTransceiver.sender.setParameters(audioParameters);
+        }
+      } catch (error) {
+        console.debug("[rtc:audio] Não foi possível definir o bitrate de voz; usando o padrão:", error);
+      }
       if (screenStreamRef.current) await configureScreenVideoSender(screenVideoTransceiver.sender);
     });
     peerMediaSetupRef.current.set(peerId, mediaSetup);
@@ -2838,7 +2992,13 @@ function App() {
       console.info(`[webrtc:ice] ${displayName} (${peerId}): ${state}`);
 
       if (state === "failed") {
-        setCallStatus("Falha na conexão de áudio. O servidor TURN precisa ser configurado.");
+        setCallStatus("Falha na conexão de áudio. Tentando reiniciar a rota de mídia...");
+        try {
+          peerConnection.restartIce();
+          void negotiatePeer(peerId, peerConnection, "reinício ICE após falha");
+        } catch (error) {
+          console.warn(`[webrtc:ice] Não foi possível reiniciar a conexão com ${displayName}:`, error);
+        }
       } else if (state === "disconnected") {
         setCallStatus("Conexão de áudio interrompida. Tentando reconectar...");
       } else if (state === "checking") {
@@ -2869,20 +3029,69 @@ function App() {
     return peerConnection;
   }
 
+  function isPolitePeer(peerId: string) {
+    const localPeerId = socketRef.current?.id ?? "";
+    return Boolean(localPeerId && localPeerId.localeCompare(peerId) > 0);
+  }
+
+  async function negotiatePeer(peerId: string, peerConnection: RTCPeerConnection, reason: string) {
+    const previous = negotiationQueueRef.current.get(peerId) ?? Promise.resolve();
+    const negotiation = previous.catch(() => undefined).then(async () => {
+      if (peerConnection.connectionState === "closed") return;
+      if (peerConnection.signalingState !== "stable" || makingOfferPeersRef.current.has(peerId)) {
+        pendingRenegotiationPeersRef.current.add(peerId);
+        console.info(`[webrtc:negotiation] ${peerId}: ${reason} adiada (${peerConnection.signalingState}).`);
+        return;
+      }
+
+      makingOfferPeersRef.current.add(peerId);
+      try {
+        await (peerMediaSetupRef.current.get(peerId) ?? Promise.resolve());
+        if (peerConnection.signalingState !== "stable") {
+          pendingRenegotiationPeersRef.current.add(peerId);
+          return;
+        }
+
+        const offer = await peerConnection.createOffer();
+        await peerConnection.setLocalDescription(offer);
+        if (peerConnection.localDescription?.type !== "offer") return;
+
+        socketRef.current?.emit("webrtc:offer", {
+          to: peerId,
+          description: peerConnection.localDescription
+        });
+        console.info(`[webrtc:negotiation] Oferta enviada para ${peerId} (${reason}).`, {
+          signalingState: peerConnection.signalingState,
+          transceivers: peerConnection.getTransceivers().map((transceiver) => ({
+            kind: transceiver.receiver.track.kind,
+            mid: transceiver.mid,
+            direction: transceiver.direction,
+            currentDirection: transceiver.currentDirection,
+            sendingTrack: Boolean(transceiver.sender.track)
+          }))
+        });
+      } catch (error) {
+        console.error(`[webrtc:negotiation] Falha ao negociar com ${peerId} (${reason}):`, error);
+        setCallStatus("Não foi possível atualizar o envio de áudio/vídeo. Tentando novamente ao estabilizar a chamada.");
+        pendingRenegotiationPeersRef.current.add(peerId);
+      } finally {
+        makingOfferPeersRef.current.delete(peerId);
+      }
+    });
+
+    negotiationQueueRef.current.set(peerId, negotiation.then(() => undefined, () => undefined));
+    await negotiation;
+  }
+
+  function flushPendingNegotiation(peerId: string, peerConnection: RTCPeerConnection) {
+    if (!pendingRenegotiationPeersRef.current.has(peerId) || peerConnection.signalingState !== "stable") return;
+    pendingRenegotiationPeersRef.current.delete(peerId);
+    void Promise.resolve().then(() => negotiatePeer(peerId, peerConnection, "alteração de mídia pendente"));
+  }
+
   async function sendOffer(peer: PeerSummary) {
-    try {
-      const peerConnection = createPeerConnection(peer.peerId, peer.displayName, peer.avatarData, peer.userId, peer.username, peer.friendCode, peer.microphoneMuted, peer.deafened, peer.serverMuted, peer.serverDeafened, peer.handRaised, peer.stageSpeaker);
-      await (peerMediaSetupRef.current.get(peer.peerId) ?? Promise.resolve());
-      const offer = await peerConnection.createOffer();
-      await peerConnection.setLocalDescription(offer);
-      socketRef.current?.emit("webrtc:offer", {
-        to: peer.peerId,
-        description: peerConnection.localDescription
-      });
-    } catch (error) {
-      console.error("Falha ao criar oferta WebRTC:", error);
-      setCallStatus("Não foi possível iniciar a conexão com outro participante.");
-    }
+    const peerConnection = createPeerConnection(peer.peerId, peer.displayName, peer.avatarData, peer.userId, peer.username, peer.friendCode, peer.microphoneMuted, peer.deafened, peer.serverMuted, peer.serverDeafened, peer.handRaised, peer.stageSpeaker);
+    await negotiatePeer(peer.peerId, peerConnection, "entrada inicial na chamada");
   }
 
   async function applyPendingCandidates(peerId: string, peerConnection: RTCPeerConnection) {
@@ -3033,6 +3242,11 @@ function App() {
       peerMediaSetupRef.current.delete(payload.peerId);
       peerConnectionsRef.current.delete(payload.peerId);
       pendingCandidatesRef.current.delete(payload.peerId);
+      makingOfferPeersRef.current.delete(payload.peerId);
+      settingRemoteAnswerPeersRef.current.delete(payload.peerId);
+      ignoredOfferPeersRef.current.delete(payload.peerId);
+      pendingRenegotiationPeersRef.current.delete(payload.peerId);
+      negotiationQueueRef.current.delete(payload.peerId);
       setRemotePeers((current) => {
         const next = { ...current };
         delete next[payload.peerId];
@@ -3286,20 +3500,41 @@ function App() {
     });
 
     connectionSocketInstance.on("webrtc:offer", async ({ from, description }: OfferSignal) => {
+      const peerConnection = createPeerConnection(from, "Participante");
       try {
-        const peerConnection = createPeerConnection(from, "Participante");
-        await (peerMediaSetupRef.current.get(from) ?? Promise.resolve());
+        const readyForOffer = !makingOfferPeersRef.current.has(from)
+          && (peerConnection.signalingState === "stable" || settingRemoteAnswerPeersRef.current.has(from));
+        const offerCollision = description.type === "offer" && !readyForOffer;
+        const ignoreOffer = !isPolitePeer(from) && offerCollision;
+
+        ignoredOfferPeersRef.current.delete(from);
+        if (ignoreOffer) {
+          ignoredOfferPeersRef.current.add(from);
+          console.info(`[webrtc:negotiation] Oferta simultânea de ${from} ignorada pelo participante impolite.`);
+          return;
+        }
+
+        if (description.type === "answer") settingRemoteAnswerPeersRef.current.add(from);
         await peerConnection.setRemoteDescription(new RTCSessionDescription(description));
+        settingRemoteAnswerPeersRef.current.delete(from);
         await applyPendingCandidates(from, peerConnection);
-        const answer = await peerConnection.createAnswer();
-        await peerConnection.setLocalDescription(answer);
-        connectionSocketInstance.emit("webrtc:answer", {
-          to: from,
-          description: peerConnection.localDescription
-        });
+
+        if (description.type === "offer") {
+          const answer = await peerConnection.createAnswer();
+          await peerConnection.setLocalDescription(answer);
+          connectionSocketInstance.emit("webrtc:answer", {
+            to: from,
+            description: peerConnection.localDescription
+          });
+        }
+        flushPendingNegotiation(from, peerConnection);
       } catch (error) {
-        console.error("Falha ao responder chamada:", error);
-        setCallStatus("Não foi possível responder à chamada.");
+        settingRemoteAnswerPeersRef.current.delete(from);
+        console.error("Falha ao processar negociação WebRTC:", error, {
+          signalingState: peerConnection.signalingState,
+          connectionState: peerConnection.connectionState
+        });
+        setCallStatus("Não foi possível negociar o áudio/vídeo com este participante.");
       }
     });
 
@@ -3307,9 +3542,14 @@ function App() {
       const peerConnection = peerConnectionsRef.current.get(from);
       if (!peerConnection) return;
       try {
+        settingRemoteAnswerPeersRef.current.add(from);
         await peerConnection.setRemoteDescription(new RTCSessionDescription(description));
+        settingRemoteAnswerPeersRef.current.delete(from);
+        ignoredOfferPeersRef.current.delete(from);
         await applyPendingCandidates(from, peerConnection);
+        flushPendingNegotiation(from, peerConnection);
       } catch (error) {
+        settingRemoteAnswerPeersRef.current.delete(from);
         console.error("Falha ao aplicar resposta WebRTC:", error);
       }
     });
@@ -3325,7 +3565,9 @@ function App() {
       try {
         await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
       } catch (error) {
-        console.warn("Falha ao adicionar candidato ICE:", error);
+        if (!ignoredOfferPeersRef.current.has(from)) {
+          console.warn("Falha ao adicionar candidato ICE:", error);
+        }
       }
     });
 
@@ -5021,7 +5263,9 @@ function App() {
           echoCancellation: settings.echoCancellation,
           noiseSuppression: false,
           autoGainControl: settings.autoGainControl,
-          channelCount: 1,
+          channelCount: { ideal: 1 },
+          sampleRate: { ideal: 48000 },
+          sampleSize: { ideal: 16 },
           ...(settings.microphoneDeviceId ? { deviceId: { exact: settings.microphoneDeviceId } } : {})
         },
         video: mode === "video" ? {
@@ -5060,6 +5304,7 @@ function App() {
           setDeviceStatus("O ganho de software não pôde ser iniciado neste dispositivo; usando o microfone sem amplificação.");
         }
       }
+      outgoingAudioTrack.contentHint = "speech";
       const stream = new MediaStream([...rawStream.getVideoTracks(), outgoingAudioTrack]);
       const micStartsEnabled = settings.pushToTalkEnabled ? false : settings.microphoneOnEntry;
       stream.getAudioTracks().forEach((track) => { track.enabled = micStartsEnabled; });
@@ -5128,6 +5373,11 @@ function App() {
     screenVideoSendersRef.current.clear();
     peerMediaSetupRef.current.clear();
     pendingCandidatesRef.current.clear();
+    makingOfferPeersRef.current.clear();
+    settingRemoteAnswerPeersRef.current.clear();
+    ignoredOfferPeersRef.current.clear();
+    pendingRenegotiationPeersRef.current.clear();
+    negotiationQueueRef.current.clear();
     screenStreamRef.current?.getTracks().forEach((track) => {
       track.onended = null;
       track.stop();
@@ -5236,6 +5486,17 @@ function App() {
       existingTrack.enabled = nextEnabled;
       setCameraOff(!nextEnabled);
       setLocalPreview(currentStream ?? null);
+      if (nextEnabled) {
+        const renegotiations = Array.from(peerConnectionsRef.current.entries()).map(async ([peerId, peerConnection]) => {
+          const sender = cameraVideoSendersRef.current.get(peerConnection);
+          const transceiver = sender
+            ? peerConnection.getTransceivers().find((item) => item.sender === sender)
+            : undefined;
+          if (transceiver && transceiver.direction !== "sendrecv") transceiver.direction = "sendrecv";
+          await negotiatePeer(peerId, peerConnection, "câmera reativada");
+        });
+        await Promise.allSettled(renegotiations);
+      }
       setCallStatus(nextEnabled ? "Câmera ativada." : "Câmera desativada.");
       return;
     }
@@ -5258,12 +5519,21 @@ function App() {
       const nextStream = new MediaStream([...(currentStream?.getTracks() ?? []), cameraTrack]);
       localStreamRef.current = nextStream;
       setLocalPreview(nextStream);
-      const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
-        await cameraVideoSendersRef.current.get(peerConnection)?.replaceTrack(cameraTrack);
+      const replacements = Array.from(peerConnectionsRef.current.entries()).map(async ([peerId, peerConnection]) => {
+        let sender = cameraVideoSendersRef.current.get(peerConnection);
+        if (!sender) {
+          sender = peerConnection.addTransceiver(cameraTrack, { direction: "sendrecv" }).sender;
+          cameraVideoSendersRef.current.set(peerConnection, sender);
+        } else {
+          await sender.replaceTrack(cameraTrack);
+        }
+        const transceiver = peerConnection.getTransceivers().find((item) => item.sender === sender);
+        if (transceiver && transceiver.direction !== "sendrecv") transceiver.direction = "sendrecv";
+        await negotiatePeer(peerId, peerConnection, "câmera iniciada durante a chamada");
       });
       await Promise.all(replacements);
       setCameraOff(false);
-      setCallStatus("Câmera ativada e transmitindo.");
+      setCallStatus("Câmera ativada e negociada com os participantes.");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Não foi possível ativar a câmera.";
       setCallStatus(message);
@@ -5346,10 +5616,18 @@ function App() {
       if (!screenTrack) throw new Error("Nenhuma tela foi selecionada.");
       screenStreamRef.current = screenStream;
 
-      const replacements = Array.from(peerConnectionsRef.current.values()).map(async (peerConnection) => {
-        const screenVideoSender = screenVideoSendersRef.current.get(peerConnection);
-        await screenVideoSender?.replaceTrack(screenTrack);
-        if (screenVideoSender) await configureScreenVideoSender(screenVideoSender, quality, frameRate);
+      const replacements = Array.from(peerConnectionsRef.current.entries()).map(async ([peerId, peerConnection]) => {
+        let screenVideoSender = screenVideoSendersRef.current.get(peerConnection);
+        if (!screenVideoSender) {
+          screenVideoSender = peerConnection.addTransceiver(screenTrack, { direction: "sendrecv" }).sender;
+          screenVideoSendersRef.current.set(peerConnection, screenVideoSender);
+        } else {
+          await screenVideoSender.replaceTrack(screenTrack);
+        }
+        const transceiver = peerConnection.getTransceivers().find((item) => item.sender === screenVideoSender);
+        if (transceiver && transceiver.direction !== "sendrecv") transceiver.direction = "sendrecv";
+        await configureScreenVideoSender(screenVideoSender, quality, frameRate);
+        await negotiatePeer(peerId, peerConnection, "compartilhamento de tela iniciado");
       });
       await Promise.all(replacements);
 
@@ -5813,7 +6091,14 @@ function App() {
                   )}
                 </div>
               </div>
-              <span className="call-participant-total">{Object.keys(remotePeers).length + 1} conectado(s)</span>
+              <div className="call-header-meta">
+                <span className={`call-quality-pill call-quality-${callQuality.level}`} title={callQuality.detail}>
+                  <i aria-hidden="true" />
+                  <strong>{callQuality.label}</strong>
+                  {callQuality.detail && <small>{callQuality.detail}</small>}
+                </span>
+                <span className="call-participant-total">{Object.keys(remotePeers).length + 1} conectado(s)</span>
+              </div>
             </div>
 
             {Object.entries(remotePeers).map(([peerId, peer]) => (
@@ -5868,6 +6153,28 @@ function App() {
             <div className="call-control-dock" aria-label="Controles da chamada">
               {stageCallState.active && <button type="button" className={`call-dock-button ${stageCallState.handRaised ? "sharing-active" : ""}`} onClick={toggleStageHand} title={stageCallState.handRaised ? "Abaixar a mão" : "Pedir para falar no palco"}><span>{stageCallState.handRaised ? "✋" : "✋"}</span><small>{stageCallState.handRaised ? "Mão levantada" : "Levantar mão"}</small></button>}
               <div className="call-dock-tools">
+                <button
+                  type="button"
+                  className={`call-dock-button ${muted ? "control-off" : ""}`}
+                  onClick={toggleMicrophone}
+                  disabled={serverMutedSelf || serverDeafenedSelf || settings.pushToTalkEnabled || microphoneTestActive}
+                  aria-pressed={muted}
+                  title={settings.pushToTalkEnabled ? `Push-to-Talk ativo: segure ${settings.pushToTalkKey === "Space" ? "Espaço" : settings.pushToTalkKey} para falar` : muted ? "Ativar microfone" : "Mutar microfone"}
+                >
+                  <span>{muted ? "🎙̸" : "🎙"}</span>
+                  <small>{settings.pushToTalkEnabled ? "Push-to-Talk" : muted ? "Ativar mic" : "Mutar mic"}</small>
+                </button>
+                <button
+                  type="button"
+                  className={`call-dock-button ${deafened ? "deafen-active" : ""}`}
+                  onClick={toggleDeafen}
+                  disabled={!callActive || serverDeafenedSelf}
+                  aria-pressed={deafened}
+                  title={deafened ? "Reativar áudio dos participantes" : "Ensurdecer: mutar saída e microfone"}
+                >
+                  <span>{deafened ? "🔇" : "🎧"}</span>
+                  <small>{deafened ? "Ativar áudio" : "Ensurdecer"}</small>
+                </button>
                 <button className={`call-dock-button ${cameraOff ? "control-off" : ""}`} onClick={() => void toggleCamera()} title={cameraOff ? "Ativar câmera" : "Desativar câmera"}><span>▣</span><small>{cameraOff ? "Ativar câmera" : "Desativar câmera"}</small></button>
                 <button className={`call-dock-button ${screenSharing ? "sharing-active" : ""}`} onClick={() => void handleScreenShareAction()} title={screenSharing ? "Parar compartilhamento" : "Compartilhar tela"}><span>▤</span><small>{screenSharing ? "Parar tela" : "Mostrar tela"}</small></button>
                 <button className={`call-dock-button ${settings.transmissionMuted ? "control-off" : ""}`} onClick={() => updateSettings({ transmissionMuted: !settings.transmissionMuted })} title={settings.transmissionMuted ? "Ativar áudio das transmissões recebidas" : "Silenciar áudio das transmissões recebidas"}><span>{settings.transmissionMuted ? "🔇" : "🔊"}</span><small>{settings.transmissionMuted ? "Ativar tela" : "Mutar tela"}</small></button>

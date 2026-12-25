@@ -610,7 +610,9 @@ function DownloadPage({ onBack }: { onBack: () => void }) {
       </div>
     </section>
   );
-}function InvitePage({ code, user, busy, error, notice, onJoin, onLogin, onRegister, onHome }: { code: string; user: PublicUser | null; busy: boolean; error: string; notice: string; onJoin: () => void; onLogin: () => void; onRegister: () => void; onHome: () => void }) {
+}
+
+function InvitePage({ code, user, busy, error, notice, onJoin, onLogin, onRegister, onHome }: { code: string; user: PublicUser | null; busy: boolean; error: string; notice: string; onJoin: () => void; onLogin: () => void; onRegister: () => void; onHome: () => void }) {
   return <section className="invite-page container"><div className="invite-card"><button className="back-link" onClick={onHome} type="button">← Voltar</button><div className="invite-emblem">◈</div><span className="section-kicker">CONVITE DE SERVIDOR</span><h1>Você foi convidado<br />para uma <span className="gradient-text">comunidade.</span></h1><p>Entre com sua conta do Projeto Chat para aceitar o convite e fazer parte do servidor.</p><div className="invite-code"><small>CÓDIGO DO CONVITE</small><strong>{code || "NÃO INFORMADO"}</strong></div>{error && <div className="form-alert error">{error}</div>}{notice && <div className="form-alert success">{notice}</div>}{user ? <button className="button button-primary button-large full-width" onClick={onJoin} disabled={busy || !code} type="button">{busy ? "Entrando..." : "Entrar no servidor"} <span>↗</span></button> : <div className="invite-actions"><button className="button button-primary full-width" onClick={onLogin} type="button">Entrar na conta</button><button className="button button-outline full-width" onClick={onRegister} type="button">Criar uma conta</button></div>}<small className="invite-footnote">Nunca compartilhe sua senha. O convite não solicita dados além do login normal do Projeto Chat.</small></div></section>;
 }
 
